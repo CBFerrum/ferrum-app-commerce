@@ -61,6 +61,16 @@ impl Req<'_> {
         self.user.ok_or_else(|| Error::Unauthorized("sign in to see your orders".into()))
     }
 
+    /// The store's own people at the desk: a member, never a customer signed in on the storefront's host (their context
+    /// is `outside`), who has the shopper's routes and nothing of the desk's.
+    fn desk(&self) -> Result<&Ctx> {
+        let user = self.signed_in()?;
+        if user.outside {
+            return Err(Error::Forbidden("this is the store's desk: a shopper has their own orders and account".into()));
+        }
+        Ok(user)
+    }
+
     fn limit(&self, default: i64, max: i64) -> Result<i64> {
         match self.query("limit") {
             None => Ok(default),
@@ -388,14 +398,20 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         }
         // The store's people, at the desk: what may come back on an order, and what a choice comes to.
         ("POST", ["desk", "refund-plan"]) => {
-            let user = r.signed_in()?;
+            let user = r.desk()?;
             ok(refund::plan(k, user, &r.ctx, &r.body()?).await?)
         }
         // What the desk's change of an order would do, worked out by the save's own code and thrown away.
         ("POST", ["desk", "change-preview"]) => {
-            let user = r.signed_in()?;
+            let user = r.desk()?;
             ok(edit::preview(k, user, &r.body()?).await?)
         }
+        // Who the storefront knows the shopper as: what its header shows ("Your account", or their name and Sign out).
+        // Public pages are the same for everyone, so the script asks.
+        ("GET", ["me"]) => ok(match r.user {
+            Some(u) => json!({"signed_in": true, "name": if u.full_name.trim().is_empty() { u.email.clone() } else { u.full_name.clone() }}),
+            None => json!({"signed_in": false, "name": null}),
+        }),
         ("GET", ["orders"]) => {
             let user = r.signed_in()?;
             ok(orders::own_documents(k, &r.ctx, user, "SalesOrder", r.query("cursor").map(str::to_string)).await?)

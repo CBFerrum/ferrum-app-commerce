@@ -1,7 +1,7 @@
 // Commerce's route table, apart from the page that mounts it so a test can mount the real thing.
 
-import { useEffect } from "react";
-import { Link, type RouteObject, useRouteError } from "react-router";
+import { type ReactElement, useEffect } from "react";
+import { Link, Outlet, type RouteObject, useRouteError } from "react-router";
 import { shell, t } from "@ferrum/client";
 import { EmptyState, ErrorState } from "@ferrum/kit";
 import { RequireAuth } from "@ferrum/records/frame";
@@ -65,4 +65,22 @@ export const routes: RouteObject[] = [
         { path: "*", element: <NotFound /> },
       ],
     },
+];
+
+/** The customer's page of the workspace's portal: one screen, "Your orders" (`Portal.tsx`). */
+export const portalRoutes = (Page: () => ReactElement): RouteObject[] => [
+  {
+    path: "/",
+    element: (
+      <main className="shop-portal-page">
+        <Started />
+        <Outlet />
+      </main>
+    ),
+    errorElement: <RouteError />,
+    children: [
+      { index: true, element: <Page /> },
+      { path: "*", element: <NotFound /> },
+    ],
+  },
 ];

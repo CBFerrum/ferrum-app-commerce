@@ -4710,3 +4710,133 @@ async fn attributes_and_facets() {
     let left = flat(&facets("/catalog".into()).await);
     assert!(!left.iter().any(|f| f.1 == "Cotton" || f.0 == "Size") && left.contains(&("Brand".into(), "Acme".into(), 1, false)), "{left:?}");
 }
+
+#[test]
+fn site_session_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(site_session()).await.unwrap() });
+}
+
+/// A shopper signed in on the storefront's own host (S4-C1): the platform hands the package their customer self
+/// (`Kernel::customer_ctx`: `outside`, portal roles only, a member who shops included). The public pages and the
+/// public routes serve them as anyone; their own orders, invoices and account are read as them; the desk is not theirs.
+async fn site_session() {
+    let Shop { t, tenant, mug, .. } = small_shop("site-session").await;
+    let customer_self = |email: &'static str, name: &'static str, roles: Vec<String>| {
+        let (k, admin) = (t.k.clone(), t.ctx.clone());
+        async move {
+            let u = k.create_user(&admin, email, name, Some("Correct-Horse-9"), &roles, false).await.unwrap();
+            k.customer_ctx(tenant, u, None, "site-session".into(), None).await.unwrap()
+        }
+    };
+    let asha = customer_self("asha.s@example.com", "Asha Shah", vec![]).await;
+    let ravi = customer_self("ravi.s@example.com", "Ravi Sen", vec![]).await;
+    let member = customer_self("manager.s@shop.test", "Store Manager", vec!["Website Manager".to_string()]).await;
+    assert!(asha.outside && ravi.outside && member.outside, "a customer self is outside, a member who shops included");
+    let cod = json!({"payment_method": "Cash on Delivery", "accept_terms": true});
+    let order = |who: &Ctx, email: &'static str, name: &'static str, key: &'static str| {
+        let (t, cod, who) = (&t, cod.clone(), who.clone());
+        async move {
+            let (cart, _) = t.new_cart(Some(&who), json!([{"item": "blue-mug", "qty": 1}])).await;
+            t.ok(Some(&who), "PUT", "/cart/details", &[("x-cart-token", cart.as_str())], Some(details(email, name, "IN"))).await;
+            let done = t.checkout(Some(&who), &cart, key, cod).await.expect("a signed-in checkout");
+            done["order"]["number"].as_str().unwrap().to_string()
+        }
+    };
+    let asha_order = order(&asha, "asha.s@example.com", "Asha Shah", "site-asha-0001").await;
+    let ravi_order = order(&ravi, "ravi.s@example.com", "Ravi Sen", "site-ravi-0001").await;
+
+    // ───────────── site_session_shows_own_orders ─────────────
+    let me = t.ok(Some(&asha), "GET", "/me", &[], None).await;
+    assert_eq!((me["signed_in"].clone(), me["name"].clone()), (json!(true), json!("Asha Shah")), "{me}");
+    assert_eq!(t.ok(None, "GET", "/me", &[], None).await["signed_in"], json!(false), "nobody signed in");
+    let mine = t.ok(Some(&asha), "GET", "/orders", &[], None).await;
+    let numbers: Vec<&Value> = mine["orders"].as_array().unwrap().iter().map(|o| &o["number"]).collect();
+    assert_eq!(numbers, vec![&json!(asha_order)], "{mine}");
+    let detail = t.ok(Some(&asha), "GET", &format!("/orders/{asha_order}"), &[], None).await;
+    assert_eq!(detail["order"]["number"], json!(asha_order));
+    assert_eq!(t.ok(Some(&asha), "GET", "/invoices", &[], None).await["invoices"], json!([]));
+    assert!(matches!(t.call(None, "GET", "/orders", &[], None).await, Err(Error::Unauthorized(_))), "signed out: sign in");
+    assert!(matches!(t.call(Some(&asha), "GET", "/subscriptions", &[], None).await, Err(Error::NotFound(_))), "Store Subscriptions is not installed");
+
+    // ───────────── commerce_site_session_two_customers ─────────────
+    for (who, other) in [(&asha, &ravi_order), (&ravi, &asha_order)] {
+        let seen = t.call(Some(who), "GET", &format!("/orders/{other}"), &[], None).await;
+        assert!(matches!(seen, Err(Error::NotFound(_))), "another customer's order is not found: {seen:?}");
+        let again = t.call(Some(who), "POST", &format!("/orders/{other}/reorder"), &[], None).await;
+        assert!(matches!(again, Err(Error::NotFound(_))), "nor reordered: {again:?}");
+        let pay = t.call(Some(who), "POST", &format!("/orders/{other}/pay"), &[], Some(json!({"payment_method": "Cash on Delivery"}))).await;
+        assert!(matches!(pay, Err(Error::NotFound(_))), "nor paid: {pay:?}");
+    }
+    let his = t.ok(Some(&ravi), "GET", "/orders", &[], None).await;
+    assert_eq!(his["orders"].as_array().unwrap().len(), 1, "{his}");
+    assert_eq!(his["orders"][0]["number"], json!(ravi_order));
+    let staff_view = t.ok(Some(&member), "GET", "/orders", &[], None).await;
+    assert_eq!(staff_view["orders"], json!([]), "a member who shops is a customer there: no staff reach to anyone's orders");
+
+    // ───────────── desk_routes_refuse_customers_on_site_host ─────────────
+    let manager = person(&t, "desk.s@shop.test", &["Website Manager"]).await;
+    for route in ["/desk/refund-plan", "/desk/change-preview"] {
+        for who in [&asha, &member] {
+            let refused = t.call(Some(who), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
+            assert!(matches!(refused, Err(Error::Forbidden(_))), "{route} is the desk's: {refused:?}");
+        }
+        let desk = t.call(Some(&manager), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
+        assert!(!matches!(desk, Err(Error::Forbidden(_)) | Err(Error::Unauthorized(_))), "the desk's own member gets past the guard: {desk:?}");
+    }
+
+    // ───────────── the public pages are the same for everyone ─────────────
+    let page = |user: Option<&Ctx>, path: &str, languages: Option<&str>| {
+        let mut headers = Map::new();
+        headers.insert("x-ferrum-site-api".into(), json!("/api/site/site-session/commerce"));
+        headers.insert("x-ferrum-site-origin".into(), json!("https://shop.example.com"));
+        if let Some(l) = languages {
+            headers.insert("x-ferrum-languages".into(), json!(l));
+        }
+        let req = SiteRequest {
+            tenant,
+            user: user.cloned(),
+            method: "GET".into(),
+            path: format!("/_site{path}"),
+            query: Map::new(),
+            headers,
+            body: vec![],
+            client_ip: "203.0.113.7".into(),
+        };
+        let (site, k) = (t.site.clone(), t.k.clone());
+        async move {
+            let r = site.handle(&k, req).await.expect("the page");
+            (r.status, String::from_utf8(r.body).unwrap())
+        }
+    };
+    for path in ["/", "/p/blue-mug", "/cart", "/account"] {
+        let (a, b) = (page(None, path, None).await, page(Some(&asha), path, None).await);
+        assert_eq!(a, b, "{path}: a signed-in customer is served the page as anyone, which a shared cache may keep");
+    }
+    let (_, account) = page(Some(&asha), "/account", None).await;
+    assert!(account.contains(r#"data-view="account""#) && account.contains(r#"href="/_auth/sign-in?next=/account""#) && account.contains("data-account"), "{account}");
+    assert!(!account.contains("Asha Shah") && !account.contains("asha.s@example.com"), "no customer's name in a page");
+    let (_, languages) = page(None, "/", Some("fr,en")).await;
+    assert!(languages.contains(r#"<html lang="en""#), "the first of what the browser asked for that the store offers");
+
+    // ───────────── the store's brand is on its pages ─────────────
+    let brand = t.insert("Brand", json!({"brand_name": "Acme Shop", "primary_color": "#2f5bea"})).await;
+    let settings = uid(&t.find_one("StoreSettings", json!({})).await);
+    t.k.update(&t.ctx, "StoreSettings", settings, obj(json!({"brand": brand["id"]})), None).await.expect("a brand named");
+    let (_, branded) = page(None, "/", None).await;
+    assert!(branded.contains(&format!("/_brand/site-session/{}.css", sid(&brand))), "{branded}");
+
+    // ───────────── signed_in_cart_gets_customer_prices ─────────────
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let wholesale = t.insert("PriceList", json!({"price_list_name": "Wholesale", "currency": inr["id"], "selling": true})).await;
+    t.insert("ItemPrice", json!({"item": mug.to_string(), "price_list": wholesale["id"], "rate": "200"})).await;
+    t.insert("Customer", json!({"customer_name": "Trade Buyer", "email": "trade.s@example.com", "default_price_list": wholesale["id"]})).await;
+    let trade = customer_self("trade.s@example.com", "Trade Buyer", vec![]).await;
+    let (_, view) = t.new_cart(Some(&trade), json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("200"), "their own price list, not the store's 250");
+    let (_, view) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("250"), "anyone else pays the store's");
+    let (_, view) = t.new_cart(Some(&asha), json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("250"), "a signed-in customer with no price list of their own pays the store's");
+}

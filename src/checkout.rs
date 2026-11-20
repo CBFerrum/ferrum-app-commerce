@@ -556,6 +556,7 @@ mod tests {
             payment_methods: vec![],
             terms_url: None,
             store_url: url.map(str::to_string),
+            brand: None,
             max_qty_per_line: Decimal::ONE_HUNDRED,
             max_cart_lines: 50,
             abandon_after_hours: 24,

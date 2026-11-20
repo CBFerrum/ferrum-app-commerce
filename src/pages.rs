@@ -50,10 +50,23 @@ pub async fn handle(k: &Kernel, ctx: &Ctx, req: &SiteRequest) -> Result<SiteResp
     };
     // The words of the page: the language the visitor asked for (?lang=, else the browser's), as the store offers it.
     let mut asked: Vec<String> = req.query.get("lang").and_then(Value::as_str).map(|l| vec![l.trim().to_lowercase()]).unwrap_or_default();
-    asked.extend(crate::words::accepted(header("accept-language")));
+    // What the browser asked for, read once by the platform (`x-ferrum-languages`), else from the header itself.
+    let platform = header("x-ferrum-languages");
+    if platform.is_empty() {
+        asked.extend(crate::words::accepted(header("accept-language")));
+    } else {
+        asked.extend(platform.split(',').filter(|c| ferrum_kernel::lang::valid_code(c)).map(str::to_string));
+    }
     let lang = crate::words::choose(&store.languages, &asked);
+    // The look of the pages: the store's brand, else the address's, else the workspace's default (BD-79).
+    let slug = api.trim_start_matches("/api/site/").split('/').next().unwrap_or_default();
+    let host_brand = header("x-ferrum-brand").parse::<uuid::Uuid>().ok();
+    let brand = match k.public_brand(ctx.tenant, store.brand, host_brand).await? {
+        Some(b) if !slug.is_empty() => b.head(slug),
+        _ => String::new(),
+    };
     let words = Value::Object(crate::words::merged(&mut tx, ctx, &lang).await?);
-    let site = Shop { origin, api, store: &store, cats: catalog::category_tree(&mut tx, ctx.tenant).await?, path: rest, lang, words };
+    let site = Shop { origin, api, store: &store, cats: catalog::category_tree(&mut tx, ctx.tenant).await?, path: rest, lang, words, brand };
     let query = |n: &str| req.query.get(n).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
     let out = match segs.as_slice() {
         [] => listing(k, ctx, &mut tx, &site, Lens::of(None, None, &query, &req.query), query("cursor")).await?,
@@ -67,6 +80,8 @@ pub async fn handle(k: &Kernel, ctx: &Ctx, req: &SiteRequest) -> Result<SiteResp
         ["cart"] => site.script_page("Your cart", "cart", "Loading your cart…"),
         ["checkout"] => site.script_page("Checkout", "checkout", "Loading checkout…"),
         ["order"] => site.script_page("Your order", "order", "Loading your order…"),
+        // The signed-in shopper's own orders and invoices: the page is the same for everyone, the script asks as the shopper.
+        ["account"] => site.script_page(&site.w("account.title", &[]), "account", &site.w("account.loading", &[])),
         ["robots.txt"] => robots(origin),
         ["sitemap.xml"] => sitemap(&mut tx, ctx, &site).await?,
         _ => site.missing(),
@@ -87,6 +102,8 @@ struct Shop<'a> {
     /// The language the page is written in, and the words the script shows in it (`words.rs`).
     lang: String,
     words: Value,
+    /// The brand's stylesheet and icon links for the head (empty: the store's own look).
+    brand: String,
 }
 
 impl Shop<'_> {
@@ -137,7 +154,7 @@ impl Shop<'_> {
             .map(|u| format!(r#" · <a href="{}">Terms</a>"#, esc(u)))
             .unwrap_or_default();
         let html = format!(
-            r##"<!doctype html><html lang="{lang}" dir="{dir}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{t}{sep}{store}</title>{description}<link rel="canonical" href="{c}">{social}{robots}<link rel="stylesheet" href="/assets/store.css?v={v}"><script type="application/json" id="store-words">{words}</script><script type="module" src="/assets/store.js?v={v}"></script>{data}</head><body data-api="{api}" data-currency="{cur}" data-precision="{prec}" data-tax="{tax}"{return_to}><a class="skip" href="#main">Skip to content</a><header class="top"><a class="brand" href="/">{store}</a><form class="search" action="/search" role="search"><input name="q" type="search" placeholder="Search the store" aria-label="Search the store" maxlength="100"></form><a class="cart-link" href="/cart">Cart<span class="count" data-cart-count hidden></span></a></header>{nav}<main id="main">{main}</main><div id="live" class="visually-hidden" role="status" aria-live="polite"></div><footer><span>© {store}</span>{terms}</footer></body></html>"##,
+            r##"<!doctype html><html lang="{lang}" dir="{dir}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{t}{sep}{store}</title>{description}<link rel="canonical" href="{c}">{social}{robots}<link rel="stylesheet" href="/assets/store.css?v={v}">{brand}<script type="application/json" id="store-words">{words}</script><script type="module" src="/assets/store.js?v={v}"></script>{data}</head><body data-api="{api}" data-currency="{cur}" data-precision="{prec}" data-tax="{tax}"{return_to}><a class="skip" href="#main">Skip to content</a><header class="top"><a class="brand" href="/">{store}</a><form class="search" action="/search" role="search"><input name="q" type="search" placeholder="Search the store" aria-label="Search the store" maxlength="100"></form><a class="account" href="/_auth/sign-in?next=/account" data-account>{account}</a><a class="cart-link" href="/cart">Cart<span class="count" data-cart-count hidden></span></a></header>{nav}<main id="main">{main}</main><div id="live" class="visually-hidden" role="status" aria-live="polite"></div><footer><span>© {store}</span>{terms}</footer></body></html>"##,
             t = esc(title),
             sep = if title.is_empty() { "" } else { " · " },
             c = esc(&canonical),
@@ -145,6 +162,8 @@ impl Shop<'_> {
             lang = esc(&self.lang),
             dir = if crate::words::right_to_left(&self.lang) { "rtl" } else { "ltr" },
             words = json_in_html(&self.words),
+            brand = self.brand,
+            account = esc(&self.w("account.sign_in", &[])),
             v = version(),
             api = esc(self.api),
             cur = esc(&self.store.currency_code),
