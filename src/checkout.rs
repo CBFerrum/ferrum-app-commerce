@@ -7,7 +7,6 @@ use crate::cart::{self, address_text, goods};
 use crate::catalog::{allocate, available, available_by_warehouse, stock_items};
 use crate::store::Store;
 use crate::{coupon, gift_card, orders, payment, token};
-use ferrum_app_erp::portal;
 use ferrum_domain::util::{b, d, get, id, money, rows, s, set, sys};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, FieldError, Filter, HookCtx, Kernel, Result, Tx, outbox};
@@ -59,10 +58,10 @@ fn from_cart(store: &Store, cart: &Doc) -> Doc {
 /// checkout makes a new guest customer.
 async fn resolve_customer(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart: &Doc, proven: Option<&str>) -> Result<(Uuid, bool)> {
     if let Some(email) = proven {
-        if let Some(c) = portal::customers_of(k, ctx, tx, email).await?.first() {
+        if let Some(c) = crate::erp::customers_of(k, ctx, tx, email).await?.first() {
             return Ok((*c, false));
         }
-        let (c, made) = portal::customer_for(k, ctx, tx, s(cart, "contact_name").unwrap_or(email), Some(email), s(cart, "phone")).await?;
+        let (c, made) = crate::erp::customer_for(k, ctx, tx, s(cart, "contact_name").unwrap_or(email), Some(email), s(cart, "phone")).await?;
         if made {
             k.set_values_tx(ctx, tx, "Customer", c, from_cart(store, cart)).await?;
         }

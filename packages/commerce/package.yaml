@@ -3,6 +3,10 @@ version: 0.6.2
 label: Commerce
 description: Online store on the same items, prices, stock and books - catalog with categories and reviews, carts, guest and customer checkout into sales orders, payment requests for gateway plugins, shipping rules and coupon codes.
 depends: [core, selling, inventory, accounting]
+# ERP's customer operations the store calls through the platform's gate (src/erp.rs), at the versions it was built for.
+uses:
+  - {capability: selling.company.customers_of, version: "^0.2"}
+  - {capability: selling.company.customer_for, version: "^0.2"}
 field_prefix: commerce_
 
 overlays:

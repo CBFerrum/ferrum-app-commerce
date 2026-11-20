@@ -26,7 +26,7 @@ pub(crate) fn remember(v: Vault) {
     *VAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
 }
 
-fn handle() -> Result<Vault> {
+pub(crate) fn handle() -> Result<Vault> {
     VAULT.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| Error::Unavailable("Commerce was registered without its vault handle".into()))
 }
 

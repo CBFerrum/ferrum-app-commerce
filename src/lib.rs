@@ -20,6 +20,7 @@ mod catalog;
 mod checkout;
 mod coupon;
 mod edit;
+mod erp;
 mod gift_card;
 mod keys;
 mod orders;

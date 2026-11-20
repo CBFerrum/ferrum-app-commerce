@@ -12,7 +12,7 @@ use crate::checkout;
 use crate::store::Store;
 use crate::{cart, edit, orders, refund, subscriptions, token};
 use async_trait::async_trait;
-use ferrum_app_erp::portal::customers_of;
+use crate::erp::customers_of;
 use ferrum_domain::util::{id, s};
 use ferrum_kernel::capability::{Invocation, Receipt};
 use ferrum_kernel::{Ctx, Error, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, with_retry};

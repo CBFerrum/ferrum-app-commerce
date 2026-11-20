@@ -11,7 +11,7 @@ support: https://github.com/CBFerrum/ferrum-app-commerce/issues
 runtime: native
 platform: ">=0.4.0, <0.5"
 # Records of ERP (items, customers, accounts, stock): installing it installs ERP.
-requires: {erp: ">=0.31.0"}
+requires: {erp: ">=0.34.0"}
 packages: [commerce]
 uninstall: ask
 ui:
