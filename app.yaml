@@ -34,7 +34,7 @@ contributes:
   # The workspace's portal: a customer's own orders and invoices at /portal/shop/, read as that customer by
   # the store's routes (src/site.rs), the same the storefront's /account page shows on the store's own host.
   shell.portal:
-    - {id: shop, title: Your orders, description: What you ordered from the store, and what is still to pay}
+    - {id: shop, title: Your orders, description: "What you ordered from the store, and what is still to pay"}
   # What the assistant should know in Commerce's pages, and what it suggests asking there.
   shell.assistant:
     - id: store
