@@ -41,7 +41,7 @@ describe("what the server says saving would do", () => {
   const via = (g?: string | null, l?: string | null) => l ?? g ?? "the first method";
 
   it("asks as the save does, for this order and never to approve a refund", () => {
-    expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "")).toEqual({ sales_order: "o1", changes: '[{"line":1,"qty":"1"}]', address: undefined, note: undefined, notify: "No", approve: "No", shipping_rule: undefined });
+    expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "")).toEqual({ sales_order: "o1", changes: [{ line: 1, qty: "1" }], address: undefined, note: undefined, notify: "No", approve: "No", shipping_rule: undefined });
     expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "r9").shipping_rule).toBe("r9");
   });
 

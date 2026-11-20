@@ -121,7 +121,7 @@ describe("changing an order", () => {
     const asked = sent.filter((x) => x.url.endsWith("/desk/change-preview"));
     expect(asked).toHaveLength(1);
     expect(asked[0].url).toBe("/api/app/commerce/desk/change-preview");
-    expect(asked[0].body).toEqual({ sales_order: "o1", changes: '[{"line":1,"qty":"1"}]', notify: "No", approve: "No" });
+    expect(asked[0].body).toEqual({ sales_order: "o1", changes: [{ line: 1, qty: "1" }], notify: "No", approve: "No" });
     // The server's lines as priced, its totals, the difference and what happens to it.
     expect(text()).toContain("The order will cost less by");
     expect(text()).toContain("₹250.00");
@@ -131,7 +131,7 @@ describe("changing an order", () => {
     expect(text()).toContain("₹250.00 is sent back through Card (Stripe) as an adjustment refund.");
     await press(button("Save the change"));
     const saved = sent.find((x) => x.url.includes("/actions/web_update_items"));
-    expect(saved?.body).toEqual({ changes: '[{"line":1,"qty":"1"}]', notify: "Yes", approve: "Yes" });
+    expect(saved?.body).toEqual({ changes: [{ line: 1, qty: "1" }], notify: "Yes", approve: "Yes" });
     expect(done).toHaveBeenCalled();
   });
 
