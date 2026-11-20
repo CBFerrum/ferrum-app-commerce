@@ -108,7 +108,7 @@ export function addressParam(a: Address | null) {
   if (!a) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(a)) if (v.trim()) out[k] = k === "country" ? v.trim().toUpperCase() : v.trim();
-  return JSON.stringify(out);
+  return out;
 }
 
 /** How the server settles what an order now comes to against what was paid (src/edit.rs, `settlement`). */
@@ -221,7 +221,7 @@ export function cancelParams(reason: string, note: string, approveNow: boolean) 
 export function updateParams(lines: OrderLine[], d: Draft, note: string, notify: boolean, approveRefund: boolean) {
   const asked = changes(lines, d);
   return {
-    changes: asked.length ? JSON.stringify(asked) : undefined,
+    changes: asked.length ? asked : undefined,
     address: addressParam(d.address),
     note: note.trim() || undefined,
     notify: notify ? "Yes" : "No",

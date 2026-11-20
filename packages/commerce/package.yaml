@@ -35,7 +35,8 @@ overlays:
       # these actions do exactly that, for web orders only (src/ship.rs checks who may).
       - {op: add_action, action: {name: web_ship, label: Ship Web Order, docstatus: [1], permission: read, condition: "doc.commerce_web_order && doc.per_delivered < 100.0 && doc.status != 'Closed'",
           confirm: "Ship this order, or the lines chosen? Stock leaves the warehouses.",
-          params: [{name: lines, label: "Lines (empty: everything left)", type: text, description: "A JSON list of {line, qty, warehouse}: the order line's id, how many (empty: all left), and a store warehouse to ship it from (empty: the one the order reserved it in)"},
+          params: [{name: lines, label: "Lines (empty: everything left)", type: list, max_items: 200, description: "The order line's id, how many (empty: all left), and a store warehouse to ship it from (empty: the one the order reserved it in)",
+                    fields: [{name: line, label: Order Line, type: data, required: true}, {name: qty, label: Quantity, type: decimal}, {name: warehouse, label: Warehouse, type: link, to: Warehouse}]},
                    {name: carrier, label: Carrier, type: data}, {name: tracking_number, label: Tracking number, type: data}, {name: tracking_url, label: Tracking link, type: data},
                    {name: notify, label: Tell the customer, type: select, options: ["Yes", "No"]}, {name: invoice, label: "Invoice it when this shipment completes the order", type: select, options: ["Yes", "No"]}],
           contract: {effect: transactional_action, returns: {type: object, properties: {delivery_note: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: DeliveryNote}, number: {type: string}}}, fulfilment: {type: string}, sales_invoice: {type: [object, "null"]}}},
@@ -52,8 +53,11 @@ overlays:
             completion: "The order cancelled (or waiting for its refunds), each payment's refund made and approved or waiting for approval, committed with this receipt; gateways carry the refunds after the commit"}}}
       - {op: add_action, action: {name: web_update_items, label: Update Web Order, docstatus: [1], permission: write, condition: "doc.commerce_web_order && doc.per_delivered < 100.0 && doc.status != 'Closed'",
           confirm: "Change this order? Promotions are priced again; what the shopper now owes is asked for, or what they are owed is sent back.",
-          params: [{name: changes, label: "Lines to change", type: text, description: "A JSON list: {line, qty} (the line's number on the order; qty 0 removes it) or {item, qty} to add an item"},
-                   {name: address, label: "New shipping address", type: text, description: "A JSON object: {line1, line2, city, state, postal_code, country}. Tax follows where the order now goes"},
+          params: [{name: changes, label: "Lines to change", type: list, max_items: 200, description: "A line (its number on the order; quantity 0 removes it) or an item to add, each with its quantity",
+                    fields: [{name: line, label: Line, type: int}, {name: item, label: Item, type: link, to: Item}, {name: qty, label: Quantity, type: decimal, required: true}]},
+                   {name: address, label: "New shipping address", type: row, description: "Tax follows where the order now goes",
+                    fields: [{name: line1, label: Address Line 1, type: data, required: true}, {name: line2, label: Address Line 2, type: data}, {name: city, label: City, type: data, required: true},
+                             {name: state, label: State, type: data}, {name: postal_code, label: Postal Code, type: data}, {name: country, label: Country, type: data, required: true}]},
                    {name: shipping_rule, label: Delivery method, type: link, to: ShippingRule, description: "Delivery is priced again for what the order now holds and where it goes: by the method it had, or the one that now applies; name one when several do"},
                    {name: note, label: Note, type: text},
                    {name: notify, label: Tell the customer, type: select, options: ["Yes", "No"]}, {name: approve, label: "Send a refund of the difference now", type: select, options: ["Yes", "No"]}],

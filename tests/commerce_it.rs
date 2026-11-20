@@ -1596,7 +1596,7 @@ async fn fulfilment() {
             "SalesOrder",
             placed.so,
             "web_ship",
-            json!({"lines": json!([{"line": mug_line["id"], "qty": "1", "warehouse": annex["id"]}]).to_string(), "carrier": "BlueDart", "tracking_number": "BD1"}),
+            json!({"lines": [{"line": mug_line["id"], "qty": "1", "warehouse": annex["id"]}], "carrier": "BlueDart", "tracking_number": "BD1"}),
         )
         .await
         .expect("first shipment");
@@ -2480,7 +2480,18 @@ async fn order_edits() {
     // ───────────── unpaid: the request is replaced by one for the new total ─────────────
     let a = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "edit@example.com", "fakepay", "edit-a-0001").await;
     assert_eq!(a.total, n("649"), "(500 + 50) at 18%");
-    let done = edit(a.so, json!({"changes": r#"[{"line": 1, "qty": "1"}]"#})).await.expect("edited");
+    // declare-lists: a row key the action does not declare, a list given as text and an address that is not a row are refused
+    // by the gate before the handler runs; a well-formed list is what the calls below send.
+    for bad in [
+        json!({"changes": [{"line": 1, "qty": "1", "price": "1"}]}),
+        json!({"changes": r#"[{"line": 1, "qty": "1"}]"#}),
+        json!({"changes": [{"line": 1}]}),
+        json!({"address": [{"line1": "5 Marine Drive"}]}),
+        json!({"address": {"line1": "5 Marine Drive", "city": "Mumbai", "country": "IN", "planet": "Earth"}}),
+    ] {
+        assert!(edit(a.so, bad.clone()).await.is_err(), "{bad}");
+    }
+    let done = edit(a.so, json!({"changes": [{"line": 1, "qty": "1"}]})).await.expect("edited");
     assert_eq!((dec(&done["total"]), dec(&done["difference"])), (n("354"), n("-295")));
     assert_eq!(t.get("PaymentRequest", a.request.unwrap()).await["status"], json!("Cancelled"), "the request for the old total is closed");
     let request = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
@@ -2491,7 +2502,7 @@ async fn order_edits() {
     pay(&t, &t.ctx, request, n("354"), "fp_edit_1").await;
 
     // ───────────── paid, then more: asked for the difference through the same method ─────────────
-    let more = edit(a.so, json!({"changes": format!(r#"[{{"item": "{tee}", "qty": 1}}]"#)})).await.expect("added");
+    let more = edit(a.so, json!({"changes": [{"item": tee.to_string(), "qty": 1}]})).await.expect("added");
     assert_eq!((dec(&more["total"]), dec(&more["difference"])), (n("826"), n("472")), "(250 + 400 + 50) at 18%");
     let again = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
     assert_eq!((dec(&t.get("PaymentRequest", again).await["amount"]), t.get("PaymentRequest", again).await["gateway"].clone()), (n("472"), json!("fakepay")));
@@ -2500,7 +2511,7 @@ async fn order_edits() {
     assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Paid"));
 
     // ───────────── paid, then less: sent back through the gateway, booked when it has gone ─────────────
-    let less = edit(a.so, json!({"changes": r#"[{"line": 3, "qty": "0"}]"#})).await.expect("removed (the delivery charge is line 2)");
+    let less = edit(a.so, json!({"changes": [{"line": 3, "qty": "0"}]})).await.expect("removed (the delivery charge is line 2)");
     assert_eq!(dec(&less["difference"]), n("-472"));
     let refund = t.find_one("OrderRefund", json!({"sales_order": a.so.to_string(), "kind": "Adjustment"})).await;
     assert_eq!((refund["status"].clone(), dec(&refund["amount"]), refund["gateway"].clone()), (json!("Approved"), n("472"), json!("fakepay")));
@@ -2514,13 +2525,15 @@ async fn order_edits() {
     let b = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 2}]), "part@example.com", "Cash on Delivery", "edit-b-0001").await;
     let so = t.get("SalesOrder", b.so).await;
     let tee_line = so["items"].as_array().unwrap().iter().find(|l| l["item_name"] == json!("Logo Tee")).unwrap()["id"].as_str().unwrap().to_string();
-    t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": format!(r#"[{{"line": "{tee_line}", "qty": "1"}}]"#), "notify": "No"}))
+    let stray = t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1", "weight": "2"}], "notify": "No"})).await;
+    assert!(stray.is_err(), "a row key web_ship does not declare is refused: {stray:?}");
+    t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1"}], "notify": "No"}))
         .await
         .expect("shipped");
     let number_of = |name: &str| so["items"].as_array().unwrap().iter().position(|l| l["item_name"] == json!(name)).unwrap() + 1;
-    let refused = edit(b.so, json!({"changes": format!(r#"[{{"line": {}, "qty": "0"}}]"#, number_of("Logo Tee"))})).await.unwrap_err().to_string();
+    let refused = edit(b.so, json!({"changes": [{"line": number_of("Logo Tee"), "qty": "0"}]})).await.unwrap_err().to_string();
     assert!(refused.contains("delivered") || refused.contains("shipped") || refused.contains("billed"), "refused in words: {refused}");
-    edit(b.so, json!({"changes": format!(r#"[{{"line": {}, "qty": "0"}}]"#, number_of("Blue Mug"))})).await.expect("the mug that has not shipped can come off");
+    edit(b.so, json!({"changes": [{"line": number_of("Blue Mug"), "qty": "0"}]})).await.expect("the mug that has not shipped can come off");
     assert_eq!(t.get("SalesOrder", b.so).await["commerce_fulfilment_status"], json!("Partly Fulfilled"));
 
     // ───────────── the address: tax follows where it now goes ─────────────
@@ -2635,7 +2648,7 @@ async fn after_sales() {
     let manager = person(&t, "manager@after-sales.example", &["Website Manager"]).await;
     for (action, params) in [
         ("web_cancel", json!({})),
-        ("web_update_items", json!({"changes": r#"[{"line": 1, "qty": "1"}]"#})),
+        ("web_update_items", json!({"changes": [{"line": 1, "qty": "1"}]})),
         ("web_resend_mail", json!({"mail": "Payment Received"})),
     ] {
         let refused = t.k.run_action(&manager, "SalesOrder", a.so, action, params).await;
@@ -2961,7 +2974,7 @@ async fn variants_generated() {
     };
     let none = generate(json!({})).await.unwrap_err().to_string();
     assert!(none.contains("what it comes in"), "{none}");
-    let made = generate(json!({"options": {"Size": ["S", "M", "L"], "Colour": ["Red"]}, "disabled": r#"{"Size": ["L"]}"#})).await.expect("generated");
+    let made = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "M"}, {"option": "Size", "value": "L"}, {"option": "Colour", "value": "Red"}], "disabled": [{"option": "Size", "value": "L"}]})).await.expect("generated");
     assert_eq!((made["website_items_made"].clone(), made["unpublished"].clone()), (json!(3), json!(1)), "{made}");
     let variants = t.count("Item", json!({"stk_variant_of": tee.to_string()})).await;
     assert_eq!(variants, 3, "ERP made the combinations");
@@ -2969,9 +2982,9 @@ async fn variants_generated() {
     assert_eq!(sites, 3);
 
     // Generated again, nothing more is made; a new value adds its combination only.
-    let again = generate(json!({"options": {"Size": ["S", "M", "L"], "Colour": ["Red"]}})).await.expect("again");
+    let again = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "M"}, {"option": "Size", "value": "L"}, {"option": "Colour", "value": "Red"}]})).await.expect("again");
     assert_eq!(again["website_items_made"], json!(0), "{again}");
-    let more = generate(json!({"options": {"Size": ["S", "XL"], "Colour": ["Red"]}})).await.expect("a new size");
+    let more = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "XL"}, {"option": "Colour", "value": "Red"}]})).await.expect("a new size");
     assert_eq!(more["website_items_made"], json!(1), "{more}");
     assert_eq!(t.count("Item", json!({"stk_variant_of": tee.to_string()})).await, 4);
 
@@ -3007,6 +3020,15 @@ async fn variants_generated() {
     let in_s = t.get_pub(&format!("/items/{}", small["slug"].as_str().unwrap())).await;
     assert_eq!((in_m["in_stock"].clone(), in_s["in_stock"].clone()), (json!(true), json!(false)), "stock per combination");
 
+    // declare-lists: the options are rows of an option and a value; another key, a map and a row without its value are refused.
+    for bad in [
+        json!({"options": [{"option": "Size", "value": "S", "price": "1"}]}),
+        json!({"options": {"Size": ["S"]}}),
+        json!({"options": [{"option": "Size"}]}),
+        json!({"options": [{"option": "Size", "value": "S"}], "disabled": r#"{"Size": ["S"]}"#}),
+    ] {
+        assert!(generate(bad.clone()).await.is_err(), "{bad}");
+    }
     // A disabled value cannot be published by hand.
     let large = t.find_one("WebsiteItem", json!({"variant_of": tee_site["id"], "options.value": "L"})).await;
     let refused = t.k.update(&t.ctx, "WebsiteItem", uid(&large), obj(json!({"published": true})), None).await.unwrap_err();
@@ -3057,7 +3079,7 @@ async fn old_workspace() {
     // The edit's refund reason, and the upkeep's new steps.
     let c = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "old-c@example.com", "fakepay", "old-c-0001").await;
     pay(&t, &t.ctx, c.request.unwrap(), c.total, "fp_old_c").await;
-    t.k.run_action(&t.ctx, "SalesOrder", c.so, "web_update_items", json!({"changes": r#"[{"line": 1, "qty": "1"}]"#}))
+    t.k.run_action(&t.ctx, "SalesOrder", c.so, "web_update_items", json!({"changes": [{"line": 1, "qty": "1"}]}))
         .await
         .expect("edited without the seeded reason");
     assert_eq!(t.count("OrderRefund", json!({"sales_order": c.so.to_string(), "kind": "Adjustment"})).await, 1);
@@ -3333,7 +3355,7 @@ async fn change_preview() {
     let a = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "prev-a@example.com", "fakepay", "prev-a-0001").await;
     assert_eq!(a.total, n("590"), "500 at 18%, delivery free");
     let mails_before = mails(&t, "prev-a@example.com").await.len();
-    let cut = json!({"changes": r#"[{"line": 1, "qty": "1"}]"#});
+    let cut = json!({"changes": [{"line": 1, "qty": "1"}]});
     let seen = preview(a.so, cut.clone()).await.expect("previewed");
     untouched(a.so, a.total, 1).await;
     assert_eq!(mails(&t, "prev-a@example.com").await.len(), mails_before, "the shopper was told nothing");
@@ -3376,7 +3398,7 @@ async fn change_preview() {
     let b = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 1}]), "prev-b@example.com", "fakepay", "prev-b-0001").await;
     assert_eq!(b.total, n("767"), "(250 + 400) at 18%, delivery free from 500: 650 + 0");
     pay(&t, &t.ctx, b.request.unwrap(), b.total, "fp_prev_b").await;
-    let take = json!({"changes": r#"[{"line": 2, "qty": "0"}]"#});
+    let take = json!({"changes": [{"line": 2, "qty": "0"}]});
     let seen = preview(b.so, take.clone()).await.expect("previewed");
     untouched(b.so, b.total, 1).await;
     assert_eq!(seen["settlement"]["kind"], json!("refund"));
@@ -3388,7 +3410,7 @@ async fn change_preview() {
     t.k.run_action(&fakepay, "OrderRefund", uid(&refund), "refund_done", json!({"refund_reference": "re_prev"})).await.expect("sent back");
 
     // ───────────── what the save refuses, the preview refuses; and only the desk asks ─────────────
-    let refused = preview(a.so, json!({"changes": r#"[{"line": 1, "qty": "-1"}]"#})).await;
+    let refused = preview(a.so, json!({"changes": [{"line": 1, "qty": "-1"}]})).await;
     assert!(matches!(refused, Err(Error::Validation(_))), "a change the save refuses, the preview refuses: {refused:?}");
     untouched(a.so, dec(&t.get("SalesOrder", a.so).await["rounded_total"]), 3).await;
     let far = preview(a.so, json!({"address": {"line1": "1 Rue", "city": "Goa", "state": "Goa", "postal_code": "403001", "country": "IN"}})).await;
