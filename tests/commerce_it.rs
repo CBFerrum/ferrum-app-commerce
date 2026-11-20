@@ -4840,3 +4840,59 @@ async fn site_session() {
     let (_, view) = t.new_cart(Some(&asha), json!([{"item": "blue-mug", "qty": 1}])).await;
     assert_eq!(dec(&view["totals"]["subtotal"]), n("250"), "a signed-in customer with no price list of their own pays the store's");
 }
+
+#[test]
+fn report_choices_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(report_choices()).await.unwrap() });
+}
+
+/// K0-7: a report groups by, and shows, only what the caller may read.
+async fn report_choices() {
+    let Shop { t, cid, .. } = small_shop("report-choices").await;
+    place(&t, json!([{"item": "blue-mug", "qty": 1}]), "k07@example.com", "Cash on Delivery", "k07-a-0001").await;
+    let rule = |v: Value| serde_json::from_value::<PermissionDef>(v).unwrap();
+    // Someone who runs the reports but whose rules hide an order's date and a store item's title.
+    for r in [
+        json!({"entity": "SalesOrder", "read": true, "hide": ["posting_date"]}),
+        json!({"entity": "Company", "read": true}),
+        json!({"entity": "Item", "read": true}),
+        json!({"entity": "StoreSettings", "read": true}),
+        json!({"entity": "ShoppingCart", "read": true}),
+        json!({"entity": "ItemCategory", "read": true}),
+        json!({"entity": "WebsiteItem", "read": true, "hide": ["title"]}),
+    ] {
+        t.k.set_role_permission(&t.ctx, "Store Analyst", &rule(r)).await.expect("the analyst's rules");
+    }
+    let analyst = person(&t, "analyst.k07@shop.test", &["Store Analyst"]).await;
+    let run = |who: &Ctx, name: &'static str, group: Option<&'static str>| {
+        let (k, who, cid) = (t.k.clone(), who.clone(), cid.to_string());
+        async move {
+            let mut p: HashMap<String, String> = HashMap::from([("company".to_string(), cid)]);
+            if let Some(g) = group {
+                p.insert("group_by".into(), g.into());
+            }
+            ferrum_domain::reports::run(&k, &who, name, &p).await
+        }
+    };
+    // a_report_refuses_grouping_by_a_field_the_caller_cannot_read
+    let refused = run(&analyst, "web_sales", Some("Day")).await;
+    assert!(matches!(refused, Err(Error::Forbidden(ref m)) if m.contains("posting_date")), "{refused:?}");
+    run(&t.ctx, "web_sales", Some("Day")).await.expect("whoever reads the date groups by it");
+    run(&analyst, "web_sales", Some("Item")).await.expect("an item's name they read");
+    // a_report_s_default_falls_back_to_a_readable_grouping: none asked for, the first they may read.
+    let theirs = run(&analyst, "web_sales", None).await.expect("by item");
+    let names = |v: &Value| v["columns"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    assert!(!names(&theirs).contains(&"day".to_string()) && names(&theirs).contains(&"name".to_string()), "{theirs}");
+    let all = run(&t.ctx, "web_sales", Some("Item")).await.unwrap();
+    assert_eq!(theirs["totals"]["revenue"], all["totals"]["revenue"], "the same sales, grouped by item");
+    let by_default = run(&t.ctx, "web_sales", None).await.unwrap();
+    assert!(names(&by_default).contains(&"day".to_string()), "whoever reads the date gets the day by default");
+    // a_report_leaves_out_columns_the_caller_cannot_read
+    let top = run(&analyst, "top_products", None).await.expect("top products");
+    assert!(!names(&top).contains(&"title".to_string()) && names(&top).contains(&"item_code".to_string()), "{top}");
+    assert!(top["rows"].as_array().unwrap().iter().all(|r| r.get("title").is_none()), "no title in a row: {top}");
+    let full = run(&t.ctx, "top_products", None).await.unwrap();
+    assert!(names(&full).contains(&"title".to_string()) && full["rows"][0].get("title").is_some(), "{full}");
+}
