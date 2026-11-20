@@ -82,6 +82,7 @@
     - {name: sales_order, type: link, to: SalesOrder, read_only: true, in_filter: true}
     - {name: payment_request, type: link, to: PaymentRequest, read_only: true}
     - {name: ordered_at, type: datetime, read_only: true}
+    - {name: phone_verification, type: data, read_only: true, hidden: true, max_length: 36, description: "The Telecom verification asked for the cart's phone before cash on delivery"}
     - {name: token_hash, type: data, read_only: true, hidden: true, unique: true, max_length: 64}
     - {name: checkout_key, type: data, read_only: true, hidden: true, max_length: 200}
   indexes: [[status, last_activity]]
@@ -120,6 +121,17 @@
        params: [{name: email, label: Shopper's Email, secret: true, description: "The email the shopper proved by signing in; empty: the cart is a guest's again"}],
        contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The cart names the shopper and the customer linked to that email, and is priced for them, committed with this receipt"}}
+    # Cash on delivery asks for a phone check when the store says so and Telecom is installed (src/otp.rs).
+    - {name: request_phone_check, label: Send a Code to My Phone, permission: write, hidden: true,
+       params: [{name: channel, label: Channel, type: select, options: [sms, whatsapp], description: "How the code goes: text by default"}],
+       contract: {effect: external_effect, unknown_outcome: manual, retention_days: 30,
+                  returns: {type: object, properties: {verification: {type: string, format: uuid}, state: {type: string}}},
+                  completion: "A verification of the cart's phone is asked of Telecom for cash on delivery, committed with this receipt; the code leaves after the commit"}}
+    - {name: check_phone, label: Check the Code, permission: write, hidden: true,
+       params: [{name: code, label: Code, required: true, secret: true, description: "The digits the shopper was sent"}],
+       contract: {effect: transactional_action, retention_days: 30,
+                  returns: {type: object, properties: {approved: {type: boolean}, state: {type: string}}},
+                  completion: "One attempt at the code is made with Telecom; the cart's phone is approved for cash on delivery once, or the attempt counts against five"}}
     - {name: checkout, label: Check Out, permission: write, hidden: true,
        params: [{name: payment_method, label: Payment Method, description: "One of the store's payment methods, by its gateway's name; empty only when a gift card pays all of it"},
                 {name: accept_terms, label: Terms Accepted, type: check},

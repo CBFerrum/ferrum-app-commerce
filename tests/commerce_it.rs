@@ -1589,9 +1589,8 @@ async fn fulfilment() {
     // Part of the mugs now, from the annex (the desk's choice), with their own tracking.
     let bad = t.k.run_action(&t.ctx, "SalesOrder", placed.so, "web_ship", json!({"lines": [{"line": mug_line["id"], "qty": "9"}]})).await;
     assert!(matches!(&bad, Err(Error::Validation(f)) if f[0].message.contains("at most 3")), "{bad:?}");
-    let first = t
-        .k
-        .run_action(
+    let first =
+        t.k.run_action(
             &t.ctx,
             "SalesOrder",
             placed.so,
@@ -2525,7 +2524,9 @@ async fn order_edits() {
     let b = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 2}]), "part@example.com", "Cash on Delivery", "edit-b-0001").await;
     let so = t.get("SalesOrder", b.so).await;
     let tee_line = so["items"].as_array().unwrap().iter().find(|l| l["item_name"] == json!("Logo Tee")).unwrap()["id"].as_str().unwrap().to_string();
-    let stray = t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1", "weight": "2"}], "notify": "No"})).await;
+    let stray =
+        t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1", "weight": "2"}], "notify": "No"}))
+            .await;
     assert!(stray.is_err(), "a row key web_ship does not declare is refused: {stray:?}");
     t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1"}], "notify": "No"}))
         .await
@@ -2984,7 +2985,9 @@ async fn variants_generated() {
     // Generated again, nothing more is made; a new value adds its combination only.
     let again = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "M"}, {"option": "Size", "value": "L"}, {"option": "Colour", "value": "Red"}]})).await.expect("again");
     assert_eq!(again["website_items_made"], json!(0), "{again}");
-    let more = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "XL"}, {"option": "Colour", "value": "Red"}]})).await.expect("a new size");
+    let more = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "XL"}, {"option": "Colour", "value": "Red"}]}))
+        .await
+        .expect("a new size");
     assert_eq!(more["website_items_made"], json!(1), "{more}");
     assert_eq!(t.count("Item", json!({"stk_variant_of": tee.to_string()})).await, 4);
 
@@ -4815,7 +4818,10 @@ async fn site_session() {
         assert_eq!(a, b, "{path}: a signed-in customer is served the page as anyone, which a shared cache may keep");
     }
     let (_, account) = page(Some(&asha), "/account", None).await;
-    assert!(account.contains(r#"data-view="account""#) && account.contains(r#"href="/_auth/sign-in?next=/account""#) && account.contains("data-account"), "{account}");
+    assert!(
+        account.contains(r#"data-view="account""#) && account.contains(r#"href="/_auth/sign-in?next=/account""#) && account.contains("data-account"),
+        "{account}"
+    );
     assert!(!account.contains("Asha Shah") && !account.contains("asha.s@example.com"), "no customer's name in a page");
     let (_, languages) = page(None, "/", Some("fr,en")).await;
     assert!(languages.contains(r#"<html lang="en""#), "the first of what the browser asked for that the store offers");

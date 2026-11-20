@@ -7,9 +7,9 @@
 //! customer, whose email was never verified, so whoever typed it must not inherit (or expose)
 //! those orders.
 
+use crate::erp::customers_of;
 use crate::store::{Store, valid_gateway};
 use crate::{payment, token};
-use crate::erp::customers_of;
 use ferrum_domain::util::{b, currency, d, find, get, id, rows, s};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, Filter, Kernel, ListQuery, Op, Result, Tx};

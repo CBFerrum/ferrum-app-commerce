@@ -34,6 +34,7 @@ overlays:
       - {op: add_field, field: {name: commerce_card_hold, type: data, label: Gift Card Hold, read_only: true, hidden: true, max_length: 40}}
       - {op: add_field, field: {name: commerce_after_sales_terms, type: text, label: Terms Shown to the Shopper, read_only: true, description: "What the shopper's cancel and return page says of the store's terms, as Store Settings word them when the link was made"}}
       - {op: add_field, field: {name: commerce_mails_resent, type: int, label: Mails Sent Again, read_only: true, no_copy: true, description: "How many times the desk sent the shopper a mail again"}}
+      - {op: add_field, field: {name: commerce_phone_verification, type: data, label: Phone Check, read_only: true, hidden: true, no_copy: true, max_length: 36, description: "The Telecom verification that approved this cash-on-delivery order's phone: one check places one order"}}
       - {op: add_field, field: {name: commerce_cards_sent, type: check, label: Gift Cards Sent, read_only: true, description: "The codes of the gift cards this order bought went to the shopper, once"}}
       # The store's people ship and invoice web orders from the desk without holding the Sales roles:
       # these actions do exactly that, for web orders only (src/ship.rs checks who may).

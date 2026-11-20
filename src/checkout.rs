@@ -391,6 +391,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
     if !missing.is_empty() {
         return Err(cart::missing_error(&missing));
     }
+    let phone_check = crate::otp::approved(k, ctx, tx, &store, &cart, gateway).await?;
     verify_lines(k, ctx, tx, &store, &cart).await?;
     if let Some(cid) = id(&cart, "coupon") {
         let locked = k.get_tx(ctx, tx, "CouponCode", cid, true).await?;
@@ -416,6 +417,11 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
             d(&so, "rounded_total").normalize(),
             d(&cart, "rounded_total").normalize()
         )));
+    }
+    if let Some(verification) = phone_check {
+        let mut v = Doc::new();
+        set(&mut v, "commerce_phone_verification", verification.to_string());
+        k.set_values_tx(ctx, tx, "SalesOrder", so_id, v).await?;
     }
     let by_card = match &card {
         Some(card) => gift_card::pay(k, ctx, tx, &store, &so, card, &client_key).await?,
@@ -566,6 +572,7 @@ mod tests {
             policy: crate::store::Policy::default(),
             resend_per_day: 3,
             languages: vec!["en".into()],
+            phone_check: false,
         }
     }
 

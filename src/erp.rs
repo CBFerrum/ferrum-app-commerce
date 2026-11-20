@@ -30,9 +30,7 @@ pub(crate) async fn customers_of(k: &Kernel, ctx: &Ctx, tx: &mut Tx, email: &str
 /// A person's customer: the oldest enabled one with this email (or phone), else an Individual customer made now (and
 /// `true`). ERP holds a lock on the address to the end of the transaction, so two first orders at once make one.
 pub(crate) async fn customer_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, name: &str, email: Option<&str>, phone: Option<&str>) -> Result<(Uuid, bool)> {
-    let answer = ask(k, ctx, tx, CUSTOMER_FOR, json!({"name": name, "email": email, "phone": phone}))
-        .await?
-        .ok_or_else(|| Error::NotFound("store".into()))?;
+    let answer = ask(k, ctx, tx, CUSTOMER_FOR, json!({"name": name, "email": email, "phone": phone})).await?.ok_or_else(|| Error::NotFound("store".into()))?;
     let customer = answer["customer"].as_str().and_then(|c| c.parse().ok()).ok_or_else(|| Error::internal("ERP's customer_for answered no customer"))?;
     Ok((customer, answer["created"].as_bool().unwrap_or(false)))
 }

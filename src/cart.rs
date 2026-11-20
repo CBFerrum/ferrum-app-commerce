@@ -131,6 +131,13 @@ impl DocHook for CartHook {
         if name == "checkout" {
             return crate::checkout::place(hc, cart, params).await.map(Some);
         }
+        if name == "request_phone_check" || name == "check_phone" {
+            let sctx = ferrum_domain::util::sys(hc.ctx);
+            let store = Store::load(hc.kernel, &sctx, hc.tx).await?;
+            let done =
+                if name == "check_phone" { crate::otp::check(hc, &store, cart, params).await? } else { crate::otp::request(hc, &store, cart, params).await? };
+            return Ok(Some(done));
+        }
         if !["add_item", "set_quantity", "set_details", "apply_code", "remove_code", "set_shipping", "identify"].contains(&name) {
             return Ok(None);
         }

@@ -3,7 +3,9 @@
 //! revenue is in the company currency; each report sees only what the caller may read.
 
 use async_trait::async_trait;
-use ferrum_domain::reports::{Params, ReportCompany, ReportSource, col, param_def, period, read_tx, readable_choice, readable_columns, readable_default, resolve_company};
+use ferrum_domain::reports::{
+    Params, ReportCompany, ReportSource, col, param_def, period, read_tx, readable_choice, readable_columns, readable_default, resolve_company,
+};
 use ferrum_domain::util::money;
 use ferrum_kernel::{Action, Ctx, Error, Kernel, Result, Tx, row_scope};
 use rust_decimal::Decimal;
@@ -61,8 +63,15 @@ impl ReportSource for CommerceReports {
         tx.rollback().await?;
         // A column that reads a field the caller may not read is left out, with its value in every row.
         let reads: &[(&str, &str, &str)] = match name {
-            "web_sales" => &[("day", "SalesOrder", "posting_date"), ("units", "SalesOrder", "items"), ("revenue", "SalesOrder", "base_grand_total"), ("revenue", "SalesOrder", "items")],
-            "top_products" => &[("item_code", "Item", "item_code"), ("title", "WebsiteItem", "title"), ("units", "SalesOrder", "items"), ("revenue", "SalesOrder", "items")],
+            "web_sales" => &[
+                ("day", "SalesOrder", "posting_date"),
+                ("units", "SalesOrder", "items"),
+                ("revenue", "SalesOrder", "base_grand_total"),
+                ("revenue", "SalesOrder", "items"),
+            ],
+            "top_products" => {
+                &[("item_code", "Item", "item_code"), ("title", "WebsiteItem", "title"), ("units", "SalesOrder", "items"), ("revenue", "SalesOrder", "items")]
+            }
             "abandoned_carts" => &[
                 ("email", "ShoppingCart", "email"),
                 ("name", "ShoppingCart", "contact_name"),
@@ -120,8 +129,11 @@ fn group_of(ctx: &Ctx, asked: Option<&str>) -> Result<&'static str> {
 /// `out` without the columns (`(column, entity, field)`) that read a field the caller may not read, and without their
 /// values in the rows and the totals.
 fn readable_output(ctx: &Ctx, mut out: Value, reads: &[(&str, &str, &str)]) -> Value {
-    let hidden: Vec<&str> =
-        reads.iter().filter(|(column, entity, field)| readable_columns(ctx, entity, vec![json!({"name": column, "field": field})]).is_empty()).map(|r| r.0).collect();
+    let hidden: Vec<&str> = reads
+        .iter()
+        .filter(|(column, entity, field)| readable_columns(ctx, entity, vec![json!({"name": column, "field": field})]).is_empty())
+        .map(|r| r.0)
+        .collect();
     if hidden.is_empty() {
         return out;
     }

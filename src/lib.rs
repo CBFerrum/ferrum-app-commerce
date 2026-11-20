@@ -24,6 +24,7 @@ mod erp;
 mod gift_card;
 mod keys;
 mod orders;
+mod otp;
 mod pages;
 mod payment;
 mod refund;
@@ -81,6 +82,10 @@ pub fn register(hooks: &mut HookRegistry) {
 /// is `commerce_subscriptions`, its code this crate's. It ships with Commerce.
 pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/subscriptions/app.yaml");
 
+/// The manifest of the connector app with Telecom (`connectors/telecom/app.yaml`): a phone check before cash on
+/// delivery; its package is `commerce_telecom`, its code this crate's (`otp.rs`). It ships with Commerce.
+pub const TELECOM_CONNECTOR_MANIFEST: &str = include_str!("../connectors/telecom/app.yaml");
+
 /// Whether `customer` has a store subscription to `plan` that gives them what it sells (trialling or
 /// active), for apps that sell access through the store.
 pub async fn entitled(tx: &mut ferrum_kernel::Tx, tenant: uuid::Uuid, customer: uuid::Uuid, plan: uuid::Uuid) -> Result<bool> {
@@ -127,6 +132,14 @@ pub fn packages() -> std::result::Result<Vec<ferrum_meta::Package>, ferrum_meta:
 #[cfg(test)]
 mod interface_tests {
     use super::*;
+
+    #[test]
+    fn the_telecom_connector_is_a_manifest_the_platform_takes() {
+        let m = ferrum_apps::AppManifest::parse(TELECOM_CONNECTOR_MANIFEST).expect("connectors/telecom/app.yaml");
+        assert_eq!(m.id, "commerce-telecom");
+        assert!(TELECOM_CONNECTOR_MANIFEST.contains("packages: [commerce_telecom]"));
+        assert!(packages().expect("packages").iter().any(|p| p.manifest.package == "commerce_telecom"), "its package ships in the crate");
+    }
 
     #[test]
     fn the_interface_is_a_release_the_platform_takes() {

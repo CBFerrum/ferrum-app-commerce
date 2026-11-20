@@ -1,0 +1,16 @@
+package: commerce_telecom
+version: 0.1.0
+label: Phone Check
+description: A phone check before cash on delivery - the shopper enters a one-time code Telecom sends to the phone on the order, and the order is placed only once it is approved.
+depends: [commerce, telecom]
+field_prefix: cotp_
+# Telecom's verification operations the store calls through the platform's gate (src/otp.rs), at the versions it was built for.
+uses:
+  - {capability: telecom.telecom_verification.create, version: "^0.9"}
+  - {capability: telecom.telecom_verification.check, version: "^0.9"}
+
+overlays:
+  - entity: StoreSettings
+    ops:
+      - {op: add_field, column: true, field: {name: cotp_check_phone, type: check, default: false, label: Check the Phone Before Cash on Delivery,
+          description: "A shopper who chooses cash on delivery first enters a code sent to the phone on the order, and the order is placed only once it is approved. Off: cash on delivery is offered as it is"}}

@@ -128,6 +128,8 @@ pub struct Store {
     pub resend_per_day: i64,
     /// The languages the storefront's words come in, the first the default.
     pub languages: Vec<String>,
+    /// Cash on delivery asks for a phone check first: the store says so and Telecom is installed (`otp.rs`).
+    pub phone_check: bool,
 }
 
 /// The company Store Settings name; `None` while the store is not set up (a workspace that has just installed Commerce).
@@ -204,6 +206,7 @@ impl Store {
             channel: s(&doc, "sales_channel").unwrap_or(WEB_SHOP).to_string(),
             gift_card_kind: id(&doc, "gift_card_kind"),
             languages: crate::words::offered(s(&doc, "store_languages")),
+            phone_check: b(&doc, "cotp_check_phone") && ctx.schema.entity("TelecomVerification").is_some(),
             resend_per_day: doc
                 .get("resend_per_day")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|t| t.parse().ok())))
@@ -276,6 +279,7 @@ impl Store {
             "max_qty_per_line": self.max_qty_per_line.normalize().to_string(),
             "max_cart_lines": self.max_cart_lines,
             "gift_cards": self.gift_card_kind.is_some(),
+            "phone_check": self.phone_check,
         })
     }
 }
