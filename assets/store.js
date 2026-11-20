@@ -482,6 +482,32 @@ function stepsBar(step) {
   return h("ol", { class: "steps", "aria-label": t("steps.label") }, h("li", { class: step > 1 ? "done" : "", "aria-current": step === 1 ? "step" : null, text: t("steps.details") }), h("li", { "aria-current": step === 2 ? "step" : null, text: t("steps.payment") }));
 }
 
+/** Cash on delivery's phone check, where the store asks for it: a code sent to the phone on the cart, then the code entered. */
+function phonePanel() {
+  const status = h("p", { class: "muted", role: "status" });
+  const input = h("input", { name: "phone.code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "12", "aria-label": t("phone.code") });
+  const send = h("button", { type: "button", class: "quiet", text: t("phone.send") });
+  const verify = h("button", { type: "button", text: t("phone.check") });
+  const say = (text, bad) => {
+    status.textContent = text;
+    status.className = bad ? "error" : "muted";
+    announce(text);
+  };
+  const run = async (button, path, body, done) => {
+    button.disabled = true;
+    try {
+      done(await call("POST", path, body, { "idempotency-key": crypto.randomUUID() }));
+    } catch (e) {
+      say(e.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  send.addEventListener("click", () => run(send, "/cart/phone-check", {}, () => say(t("phone.sent"))));
+  verify.addEventListener("click", () => run(verify, "/cart/phone-check/code", { code: input.value.trim() }, (r) => say(r.approved ? t("phone.approved") : t("phone.wrong"), !r.approved)));
+  return h("fieldset", { class: "panel phone-check", hidden: true }, h("legend", { text: t("phone.title") }), h("p", { class: "muted", text: t("phone.hint") }), h("div", { class: "row" }, send), h("div", { class: "row" }, input, verify), status);
+}
+
 async function checkoutView(root) {
   let cart, shop;
   let countries = [];
@@ -659,6 +685,7 @@ async function checkoutView(root) {
       if (!has && cardOnly.querySelector("input").checked) form.querySelector('input[name=method]:not([value=""])')?.click();
     });
     refreshLabel();
+    const phoneBox = shop.phone_check ? phonePanel() : null;
     const form = h(
       "form",
       { class: "panel" },
@@ -670,9 +697,16 @@ async function checkoutView(root) {
           ? [cardOnly, h("p", { class: "muted", text: t("payment.card_only") })]
           : h("p", { class: "error", text: t("payment.none_order") }),
       shop.terms_url ? h("label", { class: "choice" }, h("input", { type: "checkbox", name: "terms", required: true }), h("span", {}, `${t("terms.accept")} `, h("a", { href: shop.terms_url, target: "_blank", rel: "noopener", text: t("terms.link") }))) : null,
+      phoneBox,
       summaryBox,
       h("p", {}, place),
     );
+    // The phone check is cash on delivery's: shown while that is the method chosen.
+    if (phoneBox) {
+      const showPhone = () => (phoneBox.hidden = form.elements.method?.value !== "Cash on Delivery");
+      form.addEventListener("change", showPhone);
+      showPhone();
+    }
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       // A second press while the first is being sent sends nothing.

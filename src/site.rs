@@ -161,6 +161,21 @@ async fn cart_op(k: &Kernel, r: &Req<'_>, act: Option<(&str, Value)>) -> Result<
     .await
 }
 
+/// A cart's phone-check operation (`request_phone_check`, `check_phone`: cash on delivery's code, `otp.rs`), answering what
+/// the operation answers, under the request's key.
+async fn phone_op(k: &Kernel, r: &Req<'_>, name: &str, params: Value) -> Result<Value> {
+    let token = r.cart_token()?;
+    let key = request_key(r)?;
+    with_retry(|| async {
+        let mut tx = k.db.tenant_tx(r.ctx.tenant).await?;
+        let cid = cart_id(&mut tx, r.ctx.tenant, token).await?;
+        let done = invoke(k, r, &mut tx, &format!("{CART}.{name}"), json!({"id": cid, "params": params.clone()}), format!("{cid}:{key}")).await?;
+        tx.commit().await?;
+        Ok(done.result)
+    })
+    .await
+}
+
 /// A new cart through the gate (its token's hash as a value; the token itself never enters an operation), the
 /// shopper's when signed in. Answers its id and the token, shown this once.
 async fn new_cart(k: &Kernel, r: &Req<'_>, tx: &mut Tx, key: &str) -> Result<(Uuid, String)> {
@@ -384,6 +399,9 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         ("DELETE", ["cart", "coupon"]) => ok(cart_op(k, r, Some(("remove_code", json!({})))).await?),
         ("DELETE", ["cart", "codes", code]) => ok(cart_op(k, r, Some(("remove_code", json!({"code": code})))).await?),
         ("GET", ["cart", "shipping-options"]) => ok(shipping_options(k, r).await?),
+        // Cash on delivery's phone check, where the store asks for it: a code to the cart's phone, then the code.
+        ("POST", ["cart", "phone-check"]) => ok(phone_op(k, r, "request_phone_check", json!({"channel": r.body()?.get("channel")})).await?),
+        ("POST", ["cart", "phone-check", "code"]) => ok(phone_op(k, r, "check_phone", json!({"code": text(&r.body()?, "code")?})).await?),
         ("PUT", ["cart", "shipping"]) => {
             let rule = text(&r.body()?, "shipping_method")?.to_string();
             ok(cart_op(k, r, Some(("set_shipping", json!({"shipping_method": rule})))).await?)

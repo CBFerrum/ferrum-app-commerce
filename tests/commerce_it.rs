@@ -4902,3 +4902,24 @@ async fn report_choices() {
     let full = run(&t.ctx, "top_products", None).await.unwrap();
     assert!(names(&full).contains(&"title".to_string()) && full["rows"][0].get("title").is_some(), "{full}");
 }
+
+#[test]
+fn without_telecom_cash_on_delivery_is_offered_as_today_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(cash_on_delivery_without_telecom()).await.unwrap() });
+}
+
+/// COM-OTP, `without_telecom_cash_on_delivery_is_offered_as_today`: with the Telecom connector not installed the store
+/// asks for no phone check, the phone-check operations refuse, and a cash-on-delivery order is placed as it always was.
+async fn cash_on_delivery_without_telecom() {
+    let Shop { t, .. } = small_shop("cod-without-telecom").await;
+    assert_eq!(t.get_pub("/store").await["phone_check"], json!(false));
+    let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(details("cod@example.com", "Asha Rao", "IN"))).await;
+    let asked = t.cart(&cart, "POST", "/cart/phone-check", Some(json!({}))).await;
+    assert!(asked.is_err(), "no phone check is asked for here: {asked:?}");
+    let done = t.checkout(None, &cart, "cod-plain-0001", json!({"payment_method": "Cash on Delivery", "accept_terms": true})).await.expect("placed");
+    let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
+    assert!(t.get("SalesOrder", so).await.get("commerce_phone_verification").is_none_or(Value::is_null));
+}

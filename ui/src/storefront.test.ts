@@ -190,6 +190,34 @@ describe("the checkout", () => {
     expect(assign).toHaveBeenCalledWith("/order");
   });
 
+  it("asks for a phone check only while cash on delivery is chosen, where the store asks for it", async () => {
+    await toPayment({ "GET /store": { ...store, phone_check: true }, "POST /cart/phone-check": { verification: "v1", state: "Pending" }, "POST /cart/phone-check/code": (b: Body) => ({ approved: b?.code === "123456", state: "Approved" }) });
+    const form = [...document.querySelectorAll("form.panel")].pop() as HTMLFormElement;
+    const box = form.querySelector("fieldset.phone-check") as HTMLElement;
+    expect(box.hidden).toBe(true); // the card is the first method
+    const cash = form.querySelector('input[name=method][value="Cash on Delivery"]') as HTMLInputElement;
+    cash.checked = true;
+    form.dispatchEvent(new Event("change"));
+    expect(box.hidden).toBe(false);
+    (box.querySelector("button.quiet") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("A code is on its way.");
+    (box.querySelector("input") as HTMLInputElement).value = "000000";
+    (box.querySelector("button:not(.quiet)") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("That code did not work");
+    (box.querySelector("input") as HTMLInputElement).value = "123456";
+    (box.querySelector("button:not(.quiet)") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("Your phone is checked.");
+    expect(calls.filter((c) => c.path === "/cart/phone-check/code").map((c) => c.body)).toEqual([{ code: "000000" }, { code: "123456" }]);
+  });
+
+  it("shows no phone check where the store does not ask for it", async () => {
+    await toPayment({});
+    expect(document.querySelector("fieldset.phone-check")).toBeNull();
+  });
+
   it("puts the card's refusal next to the card, and the order is not placed", async () => {
     await toPayment({ "POST /checkout": { refuse: 422, body: { message: "invalid", fields: [{ field: "gift_card", message: "this card holds nothing to pay with" }] } } });
     const form = [...document.querySelectorAll("form.panel")].pop() as HTMLFormElement;
