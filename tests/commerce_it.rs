@@ -58,10 +58,11 @@ async fn kernel(db: Db) -> Arc<Kernel> {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
-    // Commerce's own packages: a call through `uses` is allowed to the packages an app owns.
+    // Commerce's own packages, as the server says an app owns them: its calls through `uses` are granted by them.
     let commerce_packages: Vec<String> =
         ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| n != "commerce_telecom").collect();
-    hooks.app("commerce", &commerce_packages, ferrum_app_commerce::register);
+    hooks.app("commerce", &[], ferrum_app_commerce::register);
+    hooks.own("commerce", &commerce_packages);
     ferrum_app_crm::register(&mut hooks);
     ferrum_finance::register(&mut hooks);
     ferrum_stock_ops::register(&mut hooks);
