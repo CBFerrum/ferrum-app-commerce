@@ -44,7 +44,8 @@ fn db_url() -> String {
 async fn kernel(db: Db) -> Arc<Kernel> {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-    packages.extend(ferrum_app_commerce::packages().expect("app packages"));
+    // The Phone Check connector needs Telecom, which these tests do not install (Bookings leaves its connector out alike).
+    packages.extend(ferrum_app_commerce::packages().expect("app packages").into_iter().filter(|p| p.name() != "commerce_telecom"));
     packages.extend(ferrum_app_crm::packages().expect("crm packages"));
     packages.extend(ferrum_finance::packages().expect("finance packages"));
     packages.extend(ferrum_stock_ops::packages().expect("stock operations packages"));

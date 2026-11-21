@@ -52,7 +52,7 @@ impl ReportSource for CommerceReports {
             }
             e => e,
         })?;
-        let mut out = match name {
+        let out = match name {
             "web_sales" => web_sales(k, ctx, &mut tx, &co, &p).await?,
             "top_products" => top_products(k, ctx, &mut tx, &co, &p).await?,
             "abandoned_carts" => abandoned(k, ctx, &mut tx, &co, &p).await?,

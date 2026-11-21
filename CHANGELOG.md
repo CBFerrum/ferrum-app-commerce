@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.20.0
+
+Needs Ferrum with customer accounts on site hosts (pull request 336) and ERP 0.34.0 or later (its customer operations).
+Package `commerce` 0.6.2; the new Phone Check connector (`commerce_telecom` 0.1.0) needs Telecom 0.9 or later.
+
+- **A shopper signed in on the store's own address.** The header shows their name and Sign out (or "Your account"); the
+  page is the same for everyone and the script asks who is signed in. `/account` lists their orders (open one, buy it
+  again) and invoices; their orders, invoices and subscriptions are read as them. The customer's own pages say nothing of
+  anyone else's. The desk's routes refuse a signed-in customer. The script sends the shopper's session with its calls, so a
+  signed-in cart gets the customer's own prices. "Your orders" is also a page of the workspace's portal.
+- **The store's look.** Store Settings name a brand (colours, logo, typeface); every storefront page wears it. The
+  language a page is written in is chosen by the platform's reading of what the browser asked for.
+- **Lists and rows are declared.** Ship's lines, Update Web Order's changes and new address, and Generate Variants'
+  options and values not sold are lists and rows with their fields, checked at every door before anything runs. Generate
+  Variants passes ERP its chosen attributes as rows.
+- **Reports show only what the caller may read.** Web Sales groups by day, item or category only for someone who may read
+  what that groups by (and starts with the first they may); every report leaves out a column of a field the caller cannot
+  read, with its values.
+- **ERP's customers through ERP's operations.** Finding a customer by address and making one for a first order are
+  `selling.company.customers_of` and `.customer_for`, not calls into ERP's code.
+- **A phone check before cash on delivery** (Phone Check connector, where Telecom is installed and the store turns it
+  on): the shopper enters a code sent to the phone on the order; the order is placed only when Telecom approved that code
+  for this order and this number, and one check places one order. Without Telecom nothing changes.
+
 ## 0.19.2
 
 Needs the same platform and ERP as 0.19.1. No database or interface change.
