@@ -4900,8 +4900,8 @@ async fn report_choices() {
     let by_default = run(&t.ctx, "web_sales", None).await.unwrap();
     assert!(names(&by_default).contains(&"day".to_string()), "whoever reads the date gets the day by default");
     // a_report_leaves_out_columns_the_caller_cannot_read
-    let (idle, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
-    t.sql(&format!("update e_shopping_cart set status = 'Abandoned', last_activity = now() where token_hash = '{}'", hash(&idle))).await;
+    t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    t.sql("update e_shopping_cart set status = 'Abandoned', last_activity = now() where status = 'Open'").await;
     let carts = run(&analyst, "abandoned_carts", None).await.expect("abandoned carts");
     assert!(!names(&carts).contains(&"last_activity".to_string()) && names(&carts).contains(&"status".to_string()), "{carts}");
     assert!(carts["rows"].as_array().unwrap().iter().all(|r| r.get("last_activity").is_none()), "no activity in a row: {carts}");
