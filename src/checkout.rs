@@ -61,7 +61,16 @@ async fn resolve_customer(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, car
         if let Some(c) = crate::erp::customers_of(k, ctx, tx, email).await?.first() {
             return Ok((*c, false));
         }
-        let (c, made) = crate::erp::customer_for(k, ctx, tx, s(cart, "contact_name").unwrap_or(email), Some(email), s(cart, "phone")).await?;
+        let (c, made) = crate::erp::customer_for(
+            k,
+            ctx,
+            tx,
+            &format!("customer-for:{}", s(cart, "id").unwrap_or_default()),
+            s(cart, "contact_name").unwrap_or(email),
+            Some(email),
+            s(cart, "phone"),
+        )
+        .await?;
         if made {
             k.set_values_tx(ctx, tx, "Customer", c, from_cart(store, cart)).await?;
         }

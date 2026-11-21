@@ -15,22 +15,28 @@ const CUSTOMERS_OF: &str = "selling.company.customers_of";
 const CUSTOMER_FOR: &str = "selling.company.customer_for";
 
 /// One of ERP's customer operations on the store's company; `None` when no Store Settings name a company yet.
-async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, params: Value) -> Result<Option<Value>> {
+async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, params: Value, key: Option<&str>) -> Result<Option<Value>> {
     let Some(company) = crate::store::company(k, ctx, tx).await? else { return Ok(None) };
-    let invocation = Invocation::new(capability, json!({"id": company, "params": params}));
+    let mut invocation = Invocation::new(capability, json!({"id": company, "params": params}));
+    if let Some(key) = key {
+        invocation = invocation.key(key);
+    }
     Ok(Some(k.call_tx(&keys::handle()?, &sys(ctx), tx, &invocation).await?.result))
 }
 
 /// The customers an address belongs to (the customer's own email or one of its contacts'), oldest first.
 pub(crate) async fn customers_of(k: &Kernel, ctx: &Ctx, tx: &mut Tx, email: &str) -> Result<Vec<Uuid>> {
-    let Some(answer) = ask(k, ctx, tx, CUSTOMERS_OF, json!({"email": email})).await? else { return Ok(vec![]) };
+    let Some(answer) = ask(k, ctx, tx, CUSTOMERS_OF, json!({"email": email}), None).await? else { return Ok(vec![]) };
     Ok(answer["customers"].as_array().into_iter().flatten().filter_map(|c| c.as_str()?.parse().ok()).collect())
 }
 
 /// A person's customer: the oldest enabled one with this email (or phone), else an Individual customer made now (and
-/// `true`). ERP holds a lock on the address to the end of the transaction, so two first orders at once make one.
-pub(crate) async fn customer_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, name: &str, email: Option<&str>, phone: Option<&str>) -> Result<(Uuid, bool)> {
-    let answer = ask(k, ctx, tx, CUSTOMER_FOR, json!({"name": name, "email": email, "phone": phone})).await?.ok_or_else(|| Error::NotFound("store".into()))?;
+/// `true`). ERP holds a lock on the address to the end of the transaction, so two first orders at once make one. `key`
+/// is the order's (a cart is checked out once): the call is made once, in the checkout's transaction.
+pub(crate) async fn customer_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, key: &str, name: &str, email: Option<&str>, phone: Option<&str>) -> Result<(Uuid, bool)> {
+    let answer = ask(k, ctx, tx, CUSTOMER_FOR, json!({"name": name, "email": email, "phone": phone}), Some(key))
+        .await?
+        .ok_or_else(|| Error::NotFound("store".into()))?;
     let customer = answer["customer"].as_str().and_then(|c| c.parse().ok()).ok_or_else(|| Error::internal("ERP's customer_for answered no customer"))?;
     Ok((customer, answer["created"].as_bool().unwrap_or(false)))
 }
