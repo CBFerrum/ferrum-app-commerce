@@ -58,7 +58,10 @@ async fn kernel(db: Db) -> Arc<Kernel> {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
-    hooks.app("commerce", &[], ferrum_app_commerce::register);
+    // Commerce's own packages: a call through `uses` is allowed to the packages an app owns.
+    let commerce_packages: Vec<String> =
+        ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| n != "commerce_telecom").collect();
+    hooks.app("commerce", &commerce_packages, ferrum_app_commerce::register);
     ferrum_app_crm::register(&mut hooks);
     ferrum_finance::register(&mut hooks);
     ferrum_stock_ops::register(&mut hooks);
@@ -4860,15 +4863,15 @@ async fn report_choices() {
     let Shop { t, cid, .. } = small_shop("report-choices").await;
     place(&t, json!([{"item": "blue-mug", "qty": 1}]), "k07@example.com", "Cash on Delivery", "k07-a-0001").await;
     let rule = |v: Value| serde_json::from_value::<PermissionDef>(v).unwrap();
-    // Someone who runs the reports but whose rules hide an order's date and a store item's title.
+    // Someone who runs the reports but whose rules hide an order's date and a cart's last activity.
     for r in [
         json!({"entity": "SalesOrder", "read": true, "hide": ["posting_date"]}),
         json!({"entity": "Company", "read": true}),
         json!({"entity": "Item", "read": true}),
         json!({"entity": "StoreSettings", "read": true}),
-        json!({"entity": "ShoppingCart", "read": true}),
+        json!({"entity": "ShoppingCart", "read": true, "hide": ["last_activity"]}),
         json!({"entity": "ItemCategory", "read": true}),
-        json!({"entity": "WebsiteItem", "read": true, "hide": ["title"]}),
+        json!({"entity": "WebsiteItem", "read": true}),
     ] {
         t.k.set_role_permission(&t.ctx, "Store Analyst", &rule(r)).await.expect("the analyst's rules");
     }
@@ -4897,11 +4900,13 @@ async fn report_choices() {
     let by_default = run(&t.ctx, "web_sales", None).await.unwrap();
     assert!(names(&by_default).contains(&"day".to_string()), "whoever reads the date gets the day by default");
     // a_report_leaves_out_columns_the_caller_cannot_read
-    let top = run(&analyst, "top_products", None).await.expect("top products");
-    assert!(!names(&top).contains(&"title".to_string()) && names(&top).contains(&"item_code".to_string()), "{top}");
-    assert!(top["rows"].as_array().unwrap().iter().all(|r| r.get("title").is_none()), "no title in a row: {top}");
-    let full = run(&t.ctx, "top_products", None).await.unwrap();
-    assert!(names(&full).contains(&"title".to_string()) && full["rows"][0].get("title").is_some(), "{full}");
+    let (idle, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    t.sql(&format!("update e_shopping_cart set status = 'Abandoned', last_activity = now() where token_hash = '{}'", hash(&idle))).await;
+    let carts = run(&analyst, "abandoned_carts", None).await.expect("abandoned carts");
+    assert!(!names(&carts).contains(&"last_activity".to_string()) && names(&carts).contains(&"status".to_string()), "{carts}");
+    assert!(carts["rows"].as_array().unwrap().iter().all(|r| r.get("last_activity").is_none()), "no activity in a row: {carts}");
+    let full = run(&t.ctx, "abandoned_carts", None).await.unwrap();
+    assert!(names(&full).contains(&"last_activity".to_string()) && full["rows"][0].get("last_activity").is_some(), "{full}");
 }
 
 #[test]
