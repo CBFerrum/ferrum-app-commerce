@@ -5,6 +5,7 @@
   module: commerce
   title_field: category_name
   search_fields: [slug]
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: category_name, type: data, required: true, max_length: 140, in_list: true}
     - {name: slug, type: data, unique: true, max_length: 140, in_list: true, description: "Name in the storefront address; made from the name when empty"}
@@ -63,6 +64,7 @@
   module: commerce
   title_field: title
   search_fields: [slug, item_code]
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: item, type: link, to: Item, required: true, unique: true, in_list: true, in_filter: true}
     - {name: item_code, type: data, fetch_from: item.item_code, read_only: true}
@@ -103,7 +105,7 @@
                  fields: [{name: option, label: Option, type: data, required: true}, {name: value, label: Value, type: data, required: true}]},
                 {name: disabled, label: "Values not sold", type: list, max_items: 90, description: "Values the store does not sell, one row for each, e.g. Size L; their combinations are made unpublished",
                  fields: [{name: option, label: Option, type: data, required: true}, {name: value, label: Value, type: data, required: true}]}],
-       contract: {effect: transactional_action, returns: {type: object, properties: {variants_made_by_erp: {description: "What ERP answered making the variants"}, website_items_made: {type: integer}, unpublished: {type: integer}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {variants_made_by_erp: {description: "What ERP answered making the variants"}, website_items_made: {type: integer}, unpublished: {type: integer}}},
                   completion: "The missing combinations made as ERP's item variants, each with its website item and this item's price, committed with this receipt"}}
     # A shopper's review and back-in-stock alert, as the storefront's routes ask for them and as an agent may.
     - {name: submit_review, label: Leave a Review, permission: write, hidden: true,
@@ -112,11 +114,11 @@
                 {name: name, label: Reviewer's Name, required: true, secret: true},
                 {name: email, label: Reviewer's Email, required: true, secret: true},
                 {name: customer, label: Customer, type: link, to: Customer, description: "Only for a reviewer who proved the email (signed in): the customer linked to it"}],
-       contract: {effect: transactional_action, returns: {type: object, properties: {review: {type: string, format: uuid, x-ferrum-link: ItemReview}, status: {type: string}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {review: {type: string, format: uuid, x-ferrum-link: ItemReview}, status: {type: string}}},
                   completion: "A Pending review of the item exists, committed with this receipt; it shows once a manager approves it"}}
     - {name: stock_alert, label: Tell Me When It Is Back, permission: read, hidden: true,
        params: [{name: email, label: Email, required: true, secret: true}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {status: {type: string}, alert: {type: [string, "null"], format: uuid, x-ferrum-link: StockAlert}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {status: {type: string}, alert: {type: [string, "null"], format: uuid, x-ferrum-link: StockAlert}}},
                   completion: "The address waits to be told once when the item is back (or already did), committed with this receipt; the mail is sent by the store's upkeep"}}
   list: {columns: [title, item, slug, published, ranking], sort: title asc}
 
@@ -125,6 +127,7 @@
   kind: master
   module: commerce
   title_field: title
+  agent: {money: false, decides: [status], sends: false}
   fields:
     - {name: website_item, type: link, to: WebsiteItem, required: true, in_list: true, in_filter: true, on_delete: cascade}
     - {name: rating, type: int, required: true, min: 1, max: 5, in_list: true}
@@ -147,12 +150,13 @@
   title_field: item_title
   search_fields: [email, item_title]
   description: "A shopper asked to be told when an out of stock item is back: told once, when it is."
+  agent: {money: false, decides: false, sends: {field: status, waiting: [Waiting], sending: [Sending], done: [Sent], ended: [Withdrawn]}, external: [create]}
   fields:
     - {name: website_item, type: link, to: WebsiteItem, required: true, read_only: true, on_delete: cascade, in_filter: true}
     - {name: item_title, type: data, read_only: true, max_length: 200, in_list: true}
     - {name: item_slug, type: data, read_only: true, max_length: 200}
     - {name: email, type: email, required: true, read_only: true, in_list: true}
-    - {name: status, type: select, options: [Waiting, Sent], default: Waiting, read_only: true, in_list: true, in_filter: true}
+    - {name: status, type: select, options: [Waiting, Sending, Sent, Withdrawn], default: Waiting, read_only: true, in_list: true, in_filter: true}
     - {name: sent_at, type: datetime, read_only: true}
   indexes: [[status, website_item]]
   list: {columns: [item_title, email, status, created_at], sort: created_at desc}

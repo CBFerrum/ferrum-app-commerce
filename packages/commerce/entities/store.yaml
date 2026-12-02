@@ -28,6 +28,7 @@
   kind: settings
   module: commerce
   title_field: store_name
+  agent: {money: false, decides: true, sends: false}
   fields:
     - {name: store_name, type: data, required: true, max_length: 140}
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", description: "Taken for you when the workspace has one company; the warehouses, taxes and accounts below are the ones of this company"}

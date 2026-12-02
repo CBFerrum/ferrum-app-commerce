@@ -44,17 +44,17 @@ overlays:
                     fields: [{name: line, label: Order Line, type: data, required: true}, {name: qty, label: Quantity, type: decimal}, {name: warehouse, label: Warehouse, type: link, to: Warehouse}]},
                    {name: carrier, label: Carrier, type: data}, {name: tracking_number, label: Tracking number, type: data}, {name: tracking_url, label: Tracking link, type: data},
                    {name: notify, label: Tell the customer, type: select, options: ["Yes", "No"]}, {name: invoice, label: "Invoice it when this shipment completes the order", type: select, options: ["Yes", "No"]}],
-          contract: {effect: transactional_action, returns: {type: object, properties: {delivery_note: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: DeliveryNote}, number: {type: string}}}, fulfilment: {type: string}, sales_invoice: {type: [object, "null"]}}},
+          contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {delivery_note: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: DeliveryNote}, number: {type: string}}}, fulfilment: {type: string}, sales_invoice: {type: [object, "null"]}}},
             completion: "A submitted delivery note for the lines shipped, and the invoice when this shipment completes the order and Invoice says so, committed with this receipt; the shopper's mail and the order_shipped event follow the commit"}}}
       - {op: add_action, action: {name: web_invoice, label: Invoice Web Order, docstatus: [1], permission: read, condition: "doc.commerce_web_order && doc.per_billed < 100.0 && doc.per_delivered >= 100.0 && doc.status != 'Closed'",
           confirm: "Create the invoice for this delivered order?",
-          contract: {effect: transactional_action, returns: {type: object, properties: {sales_invoice: {type: object}}},
+          contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {sales_invoice: {type: object}}},
             completion: "A submitted sales invoice for the delivered order, its web payment applied, committed with this receipt"}}}
       - {op: add_action, action: {name: web_cancel, label: Cancel Web Order, docstatus: [1], permission: write, condition: "doc.commerce_web_order && doc.per_delivered == 0.0 && doc.status != 'Closed'",
           confirm: "Cancel this order that has not shipped? What was paid goes back: a gift card's part onto the card, the rest through the payment it came by.",
           params: [{name: reason, label: Reason, type: link, to: ReturnReason}, {name: note, label: Note, type: text},
                    {name: approve, label: "Send the money back now", type: select, options: ["Yes", "No"], description: "No: the refunds wait for a person to approve them"}],
-          contract: {effect: transactional_action, returns: {type: object, properties: {cancelled: {type: boolean}, refunds: {type: array}}},
+          contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: true, decides: false}, effect: transactional_action, returns: {type: object, properties: {cancelled: {type: boolean}, refunds: {type: array}}},
             completion: "The order cancelled (or waiting for its refunds), each payment's refund made and approved or waiting for approval, committed with this receipt; gateways carry the refunds after the commit"}}}
       - {op: add_action, action: {name: web_update_items, label: Update Web Order, docstatus: [1], permission: write, condition: "doc.commerce_web_order && doc.per_delivered < 100.0 && doc.status != 'Closed'",
           confirm: "Change this order? Promotions are priced again; what the shopper now owes is asked for, or what they are owed is sent back.",
@@ -66,25 +66,25 @@ overlays:
                    {name: shipping_rule, label: Delivery method, type: link, to: ShippingRule, description: "Delivery is priced again for what the order now holds and where it goes: by the method it had, or the one that now applies; name one when several do"},
                    {name: note, label: Note, type: text},
                    {name: notify, label: Tell the customer, type: select, options: ["Yes", "No"]}, {name: approve, label: "Send a refund of the difference now", type: select, options: ["Yes", "No"]}],
-          contract: {effect: transactional_action, returns: {type: object, description: "What changed: the lines, the new total, and what is now asked for or sent back"},
+          contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, description: "What changed: the lines, the new total, and what is now asked for or sent back"},
             completion: "The order priced again with the changes, the difference asked for or refunded, committed with this receipt; the shopper's mail follows the commit"}}}
       # What a shopper does from the signed link in their order confirmation (a link names these actions; a guest
       # holds no role): src/shopper.rs checks the order, the store's windows and says what is wrong in words.
       - {op: add_action, action: {name: web_shopper_cancel, label: Cancel My Order, docstatus: [1], permission: read,
           confirm: "Cancel this order? What you paid goes back to you.",
           params: [{name: reason, label: Why are you cancelling?, type: text}],
-          contract: {effect: transactional_action, returns: {type: object, properties: {cancelled: {type: boolean}, refunds: {type: array}}},
+          contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: true, decides: false}, effect: transactional_action, returns: {type: object, properties: {cancelled: {type: boolean}, refunds: {type: array}}},
             completion: "The order cancelled within the store's window and its refunds made, committed with this receipt; the shopper's mail follows the commit"}}}
       - {op: add_action, action: {name: web_shopper_return, label: Return Something, docstatus: [1], permission: read,
           params: [{name: lines, label: "What are you sending back? Leave empty for everything delivered", type: text, description: "To send back only some: write each item's name or its number in the list above, then x and how many, separated by commas. Blue Mug x2, 3 sends back two Blue Mugs and one of item 3. Without an x the whole quantity delivered goes back"},
                    {name: reason, label: Why, type: data}, {name: note, label: Anything we should know, type: text}],
-          contract: {effect: transactional_action, returns: {type: object, properties: {return_request: {type: string, format: uuid, x-ferrum-link: ReturnRequest}, number: {type: string}}},
+          contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {return_request: {type: string, format: uuid, x-ferrum-link: ReturnRequest}, number: {type: string}}},
             completion: "A return request for the desk to decide, committed with this receipt; the shopper's mail follows the commit"}}}
       - {op: add_action, action: {name: web_resend_mail, label: Send Mail Again, docstatus: [1, 2], permission: write, condition: "doc.commerce_web_order",
           confirm: "Send the shopper this mail again, as the order stands now?",
           params: [{name: mail, label: Mail, type: select, required: true, options: [Shipped, Payment Received, Payment Failed, Refunded],
                     description: "Goes to the order's own address. A mail that holds a secret value (a gift card or store credit code, the confirmation's link) cannot be sent again. The same mail goes to one order only so many times a day (Store Settings)"}],
-          contract: {effect: transactional_action, returns: {type: object, properties: {sent: {type: boolean}, state: {type: [string, "null"]}, mail: {type: string}, resent: {type: string}, left_today: {type: integer}}},
+          contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {sent: {type: boolean}, state: {type: [string, "null"]}, mail: {type: string}, resent: {type: string}, left_today: {type: integer}}},
             completion: "The mail queued to the order's address, committed with this receipt; it goes out after the commit"}}}
       # read_only: it changes nothing, and its answer (a link holding the order's token) is kept by no receipt.
       - {op: add_action, action: {name: web_tracking_link, label: Tracking Link, docstatus: [1, 2], permission: read, read_only: true, condition: "doc.commerce_web_order",
@@ -107,7 +107,7 @@ overlays:
           params: [{name: gateway, label: Payment Method, required: true, description: "One of the store's payment methods (Store Settings), by its gateway's name"},
                    {name: amount, label: Amount, description: "The part to ask for, as a decimal string in the invoice's currency; what is owed and not yet asked for when empty"},
                    {name: payer_email, label: Payer Email, description: "Where the gateway writes to the payer"}],
-          contract: {effect: transactional_action,
+          contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action,
             returns: {type: object, properties: {payment_request: {type: string, format: uuid}, amount: {type: string}, currency: {type: string, description: "The invoice's currency, its ISO code"},
                                                  payment_url: {type: [string, "null"], description: "Empty here: the gateway writes it after the commit"}, expires_at: {type: [string, "null"]}}},
             completion: "A submitted payment request for the invoice, or the part asked, committed with this receipt; the gateway collects after the commit"}}}
