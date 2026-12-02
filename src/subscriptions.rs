@@ -4,12 +4,12 @@
 //! makes gets a payment request through the order's payment method, and the customer sees, pays and
 //! cancels their own subscriptions in the portal. Cancelling the web order cancels what it started.
 
+use crate::erp::customers_of;
 use crate::orders::request_view;
 use crate::payment;
 use crate::store::Store;
 use async_trait::async_trait;
 use chrono::{Duration, Months, NaiveDate};
-use ferrum_app_erp::portal::customers_of;
 use ferrum_domain::util::{b, d, elevated, find, get, id, rows, s, sys};
 use ferrum_kernel::value::parse_date;
 use ferrum_kernel::{Ctx, Doc, DocHook, Error, Filter, HookCtx, Kernel, Result, Tx};

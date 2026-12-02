@@ -14,12 +14,12 @@ describe("what is asked of the server", () => {
     // b is unchanged and the unchosen added row says nothing.
     expect(changes(lines, d)).toEqual([{ line: 1, qty: "3" }, { line: 3, qty: "5" }, { item: "item-9", qty: "2" }]);
     expect(changes(lines, draft({ qty: { a: "0" } }))).toEqual([{ line: 1, qty: "0" }]);
-    expect(updateParams(lines, draft({ qty: { a: "0" } }), " why ", false, true)).toEqual({ changes: '[{"line":1,"qty":"0"}]', address: undefined, note: "why", notify: "No", approve: "Yes" });
+    expect(updateParams(lines, draft({ qty: { a: "0" } }), " why ", false, true)).toEqual({ changes: [{ line: 1, qty: "0" }], address: undefined, note: "why", notify: "No", approve: "Yes" });
   });
 
   it("sends the address only when there is one, as the server reads it", () => {
     expect(addressParam(null)).toBeUndefined();
-    expect(addressParam({ ...emptyAddress(), line1: " 1 Road ", city: "Pune", country: "in" })).toBe('{"line1":"1 Road","city":"Pune","country":"IN"}');
+    expect(addressParam({ ...emptyAddress(), line1: " 1 Road ", city: "Pune", country: "in" })).toEqual({ line1: "1 Road", city: "Pune", country: "IN" });
     expect(addressProblem({ ...emptyAddress(), line1: "1 Road", city: "Pune" })).toMatch(/street, a city and a country/);
     expect(addressProblem({ ...emptyAddress(), line1: "1 Road", city: "Pune", country: "India" })).toMatch(/two letters/);
     expect(addressProblem({ ...emptyAddress(), line1: "1 Road", city: "Pune", country: "IN" })).toBeNull();
@@ -41,7 +41,7 @@ describe("what the server says saving would do", () => {
   const via = (g?: string | null, l?: string | null) => l ?? g ?? "the first method";
 
   it("asks as the save does, for this order and never to approve a refund", () => {
-    expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "")).toEqual({ sales_order: "o1", changes: '[{"line":1,"qty":"1"}]', address: undefined, note: undefined, notify: "No", approve: "No", shipping_rule: undefined });
+    expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "")).toEqual({ sales_order: "o1", changes: [{ line: 1, qty: "1" }], address: undefined, note: undefined, notify: "No", approve: "No", shipping_rule: undefined });
     expect(previewBody("o1", lines, draft({ qty: { a: "1" } }), "r9").shipping_rule).toBe("r9");
   });
 

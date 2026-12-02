@@ -56,12 +56,12 @@ export function problem(options: Option[]): string | null {
   return null;
 }
 
-/** The two parameters of Generate Variants, as JSON text. `disabled` is left out when nothing is off. */
-export function params(options: Option[], off: Off): { options: string; disabled?: string } {
+/** The two parameters of Generate Variants, as lists of {option, value} rows. `disabled` is left out when nothing is off. */
+export function params(options: Option[], off: Off): { options: { option: string; value: string }[]; disabled?: { option: string; value: string }[] } {
   const named = options.filter((o) => o.name.trim());
-  const made = Object.fromEntries(named.map((o) => [o.name.trim(), o.values]));
-  const not = Object.fromEntries(named.map((o) => [o.name.trim(), o.values.filter((v) => isOff(off, o.name, v))]).filter(([, v]) => (v as string[]).length));
-  return { options: JSON.stringify(made), disabled: Object.keys(not).length ? JSON.stringify(not) : undefined };
+  const made = named.flatMap((o) => o.values.map((value) => ({ option: o.name.trim(), value })));
+  const not = named.flatMap((o) => o.values.filter((v) => isOff(off, o.name, v)).map((value) => ({ option: o.name.trim(), value })));
+  return { options: made, disabled: not.length ? not : undefined };
 }
 
 /** What the server answers (src/variants.rs). */

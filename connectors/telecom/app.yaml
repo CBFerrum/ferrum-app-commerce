@@ -1,0 +1,15 @@
+# Commerce's connector with Telecom: a phone check before cash on delivery. Offered where both are installed.
+id: commerce-telecom
+name: Phone Check
+version: 0.1.0
+publisher: cbferrum
+summary: Ask for a one-time code sent to the shopper's phone before an order is placed for cash on delivery
+categories: [commerce]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-commerce
+support: https://github.com/CBFerrum/ferrum-app-commerce/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {commerce: ">=0.19", telecom: ">=0.9"}
+packages: [commerce_telecom]
+uninstall: ask

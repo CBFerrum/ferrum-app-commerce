@@ -42,9 +42,19 @@ fn db_url() -> String {
 
 /// A kernel on the test database as the server boots one (the apps registered each as itself), the vault open or not.
 async fn kernel(db: Db) -> Arc<Kernel> {
+    kernel_with(db, false).await
+}
+
+/// The same, with the Telecom app and Commerce's Phone Check connector (`commerce_telecom`) when `telecom`.
+async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-    packages.extend(ferrum_app_commerce::packages().expect("app packages"));
+    // The Phone Check connector needs Telecom, which most of these tests do not install (Bookings leaves its connector out alike).
+    let connector = |n: &str| telecom || n != "commerce_telecom";
+    packages.extend(ferrum_app_commerce::packages().expect("app packages").into_iter().filter(|p| connector(p.name())));
+    if telecom {
+        packages.extend(ferrum_app_telecom::packages().expect("telecom packages"));
+    }
     packages.extend(ferrum_app_crm::packages().expect("crm packages"));
     packages.extend(ferrum_finance::packages().expect("finance packages"));
     packages.extend(ferrum_stock_ops::packages().expect("stock operations packages"));
@@ -57,7 +67,15 @@ async fn kernel(db: Db) -> Arc<Kernel> {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
+    // Commerce's own packages, as the server says an app owns them: its calls through `uses` are granted by them.
+    let commerce_packages: Vec<String> = ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| connector(n)).collect();
     hooks.app("commerce", &[], ferrum_app_commerce::register);
+    hooks.own("commerce", &commerce_packages);
+    if telecom {
+        hooks.app("telecom", &[], ferrum_app_telecom::register);
+        let telecom_packages: Vec<String> = ferrum_app_telecom::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.own("telecom", &telecom_packages);
+    }
     ferrum_app_crm::register(&mut hooks);
     ferrum_finance::register(&mut hooks);
     ferrum_stock_ops::register(&mut hooks);
@@ -65,7 +83,14 @@ async fn kernel(db: Db) -> Arc<Kernel> {
         ferrum_domain::reports::add_source(source);
     }
     // Messages with a secret value (a gift card's code) are sealed by the vault while they wait; the mailer opens them.
-    Kernel::boot(db, catalog, hooks, KernelSettings::default(), Some(Arc::new(Captured))).await.expect("boot")
+    // Telecom's simulator connects only on a server that knows its own address (its status reports are posted to it); nothing
+    // listens there in these tests, so a report's delivery is left failing and nothing here waits for one.
+    let settings = if telecom {
+        KernelSettings { public_url: Some("http://127.0.0.1:9".into()), webhooks_allow_private: true, ..Default::default() }
+    } else {
+        KernelSettings::default()
+    };
+    Kernel::boot(db, catalog, hooks, settings, Some(Arc::new(Captured))).await.expect("boot")
 }
 
 /// What the server's mailer was handed, in order: (to, subject, html). Each fresh kernel starts it afresh.
@@ -82,6 +107,10 @@ impl ferrum_kernel::Mailer for Captured {
 }
 
 async fn fresh_kernel() -> Arc<Kernel> {
+    fresh_kernel_with(false).await
+}
+
+async fn fresh_kernel_with(telecom: bool) -> Arc<Kernel> {
     let url = db_url();
     let db = Db::connect(DbConfig { url: url.clone(), max_connections: 12, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
@@ -94,7 +123,7 @@ async fn fresh_kernel() -> Arc<Kernel> {
     };
     ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
     SENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let k = kernel(db).await;
+    let k = kernel_with(db, telecom).await;
     ferrum_domain::maintenance(&k).await.expect("maintenance");
     k
 }
@@ -1141,7 +1170,11 @@ async fn shop_with(slug: &str, packages: &[&str]) -> Shop {
 
 /// A small shop in a workspace with these settings.
 async fn shop_in(slug: &str, packages: &[&str], settings: Value) -> Shop {
-    let k = fresh_kernel().await;
+    shop_on(fresh_kernel().await, slug, packages, settings).await
+}
+
+/// A small shop on this kernel.
+async fn shop_on(k: Arc<Kernel>, slug: &str, packages: &[&str], settings: Value) -> Shop {
     let tenant = k
         .create_tenant(NewTenant {
             slug: slug.into(),
@@ -1589,14 +1622,13 @@ async fn fulfilment() {
     // Part of the mugs now, from the annex (the desk's choice), with their own tracking.
     let bad = t.k.run_action(&t.ctx, "SalesOrder", placed.so, "web_ship", json!({"lines": [{"line": mug_line["id"], "qty": "9"}]})).await;
     assert!(matches!(&bad, Err(Error::Validation(f)) if f[0].message.contains("at most 3")), "{bad:?}");
-    let first = t
-        .k
-        .run_action(
+    let first =
+        t.k.run_action(
             &t.ctx,
             "SalesOrder",
             placed.so,
             "web_ship",
-            json!({"lines": json!([{"line": mug_line["id"], "qty": "1", "warehouse": annex["id"]}]).to_string(), "carrier": "BlueDart", "tracking_number": "BD1"}),
+            json!({"lines": [{"line": mug_line["id"], "qty": "1", "warehouse": annex["id"]}], "carrier": "BlueDart", "tracking_number": "BD1"}),
         )
         .await
         .expect("first shipment");
@@ -2480,7 +2512,18 @@ async fn order_edits() {
     // ───────────── unpaid: the request is replaced by one for the new total ─────────────
     let a = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "edit@example.com", "fakepay", "edit-a-0001").await;
     assert_eq!(a.total, n("649"), "(500 + 50) at 18%");
-    let done = edit(a.so, json!({"changes": r#"[{"line": 1, "qty": "1"}]"#})).await.expect("edited");
+    // declare-lists: a row key the action does not declare, a list given as text and an address that is not a row are refused
+    // by the gate before the handler runs; a well-formed list is what the calls below send.
+    for bad in [
+        json!({"changes": [{"line": 1, "qty": "1", "price": "1"}]}),
+        json!({"changes": r#"[{"line": 1, "qty": "1"}]"#}),
+        json!({"changes": [{"line": 1}]}),
+        json!({"address": [{"line1": "5 Marine Drive"}]}),
+        json!({"address": {"line1": "5 Marine Drive", "city": "Mumbai", "country": "IN", "planet": "Earth"}}),
+    ] {
+        assert!(edit(a.so, bad.clone()).await.is_err(), "{bad}");
+    }
+    let done = edit(a.so, json!({"changes": [{"line": 1, "qty": "1"}]})).await.expect("edited");
     assert_eq!((dec(&done["total"]), dec(&done["difference"])), (n("354"), n("-295")));
     assert_eq!(t.get("PaymentRequest", a.request.unwrap()).await["status"], json!("Cancelled"), "the request for the old total is closed");
     let request = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
@@ -2491,7 +2534,7 @@ async fn order_edits() {
     pay(&t, &t.ctx, request, n("354"), "fp_edit_1").await;
 
     // ───────────── paid, then more: asked for the difference through the same method ─────────────
-    let more = edit(a.so, json!({"changes": format!(r#"[{{"item": "{tee}", "qty": 1}}]"#)})).await.expect("added");
+    let more = edit(a.so, json!({"changes": [{"item": tee.to_string(), "qty": 1}]})).await.expect("added");
     assert_eq!((dec(&more["total"]), dec(&more["difference"])), (n("826"), n("472")), "(250 + 400 + 50) at 18%");
     let again = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
     assert_eq!((dec(&t.get("PaymentRequest", again).await["amount"]), t.get("PaymentRequest", again).await["gateway"].clone()), (n("472"), json!("fakepay")));
@@ -2500,7 +2543,7 @@ async fn order_edits() {
     assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Paid"));
 
     // ───────────── paid, then less: sent back through the gateway, booked when it has gone ─────────────
-    let less = edit(a.so, json!({"changes": r#"[{"line": 3, "qty": "0"}]"#})).await.expect("removed (the delivery charge is line 2)");
+    let less = edit(a.so, json!({"changes": [{"line": 3, "qty": "0"}]})).await.expect("removed (the delivery charge is line 2)");
     assert_eq!(dec(&less["difference"]), n("-472"));
     let refund = t.find_one("OrderRefund", json!({"sales_order": a.so.to_string(), "kind": "Adjustment"})).await;
     assert_eq!((refund["status"].clone(), dec(&refund["amount"]), refund["gateway"].clone()), (json!("Approved"), n("472"), json!("fakepay")));
@@ -2514,13 +2557,17 @@ async fn order_edits() {
     let b = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 2}]), "part@example.com", "Cash on Delivery", "edit-b-0001").await;
     let so = t.get("SalesOrder", b.so).await;
     let tee_line = so["items"].as_array().unwrap().iter().find(|l| l["item_name"] == json!("Logo Tee")).unwrap()["id"].as_str().unwrap().to_string();
-    t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": format!(r#"[{{"line": "{tee_line}", "qty": "1"}}]"#), "notify": "No"}))
+    let stray =
+        t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1", "weight": "2"}], "notify": "No"}))
+            .await;
+    assert!(stray.is_err(), "a row key web_ship does not declare is refused: {stray:?}");
+    t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"lines": [{"line": tee_line.to_string(), "qty": "1"}], "notify": "No"}))
         .await
         .expect("shipped");
     let number_of = |name: &str| so["items"].as_array().unwrap().iter().position(|l| l["item_name"] == json!(name)).unwrap() + 1;
-    let refused = edit(b.so, json!({"changes": format!(r#"[{{"line": {}, "qty": "0"}}]"#, number_of("Logo Tee"))})).await.unwrap_err().to_string();
+    let refused = edit(b.so, json!({"changes": [{"line": number_of("Logo Tee"), "qty": "0"}]})).await.unwrap_err().to_string();
     assert!(refused.contains("delivered") || refused.contains("shipped") || refused.contains("billed"), "refused in words: {refused}");
-    edit(b.so, json!({"changes": format!(r#"[{{"line": {}, "qty": "0"}}]"#, number_of("Blue Mug"))})).await.expect("the mug that has not shipped can come off");
+    edit(b.so, json!({"changes": [{"line": number_of("Blue Mug"), "qty": "0"}]})).await.expect("the mug that has not shipped can come off");
     assert_eq!(t.get("SalesOrder", b.so).await["commerce_fulfilment_status"], json!("Partly Fulfilled"));
 
     // ───────────── the address: tax follows where it now goes ─────────────
@@ -2635,7 +2682,7 @@ async fn after_sales() {
     let manager = person(&t, "manager@after-sales.example", &["Website Manager"]).await;
     for (action, params) in [
         ("web_cancel", json!({})),
-        ("web_update_items", json!({"changes": r#"[{"line": 1, "qty": "1"}]"#})),
+        ("web_update_items", json!({"changes": [{"line": 1, "qty": "1"}]})),
         ("web_resend_mail", json!({"mail": "Payment Received"})),
     ] {
         let refused = t.k.run_action(&manager, "SalesOrder", a.so, action, params).await;
@@ -2961,7 +3008,7 @@ async fn variants_generated() {
     };
     let none = generate(json!({})).await.unwrap_err().to_string();
     assert!(none.contains("what it comes in"), "{none}");
-    let made = generate(json!({"options": {"Size": ["S", "M", "L"], "Colour": ["Red"]}, "disabled": r#"{"Size": ["L"]}"#})).await.expect("generated");
+    let made = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "M"}, {"option": "Size", "value": "L"}, {"option": "Colour", "value": "Red"}], "disabled": [{"option": "Size", "value": "L"}]})).await.expect("generated");
     assert_eq!((made["website_items_made"].clone(), made["unpublished"].clone()), (json!(3), json!(1)), "{made}");
     let variants = t.count("Item", json!({"stk_variant_of": tee.to_string()})).await;
     assert_eq!(variants, 3, "ERP made the combinations");
@@ -2969,9 +3016,11 @@ async fn variants_generated() {
     assert_eq!(sites, 3);
 
     // Generated again, nothing more is made; a new value adds its combination only.
-    let again = generate(json!({"options": {"Size": ["S", "M", "L"], "Colour": ["Red"]}})).await.expect("again");
+    let again = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "M"}, {"option": "Size", "value": "L"}, {"option": "Colour", "value": "Red"}]})).await.expect("again");
     assert_eq!(again["website_items_made"], json!(0), "{again}");
-    let more = generate(json!({"options": {"Size": ["S", "XL"], "Colour": ["Red"]}})).await.expect("a new size");
+    let more = generate(json!({"options": [{"option": "Size", "value": "S"}, {"option": "Size", "value": "XL"}, {"option": "Colour", "value": "Red"}]}))
+        .await
+        .expect("a new size");
     assert_eq!(more["website_items_made"], json!(1), "{more}");
     assert_eq!(t.count("Item", json!({"stk_variant_of": tee.to_string()})).await, 4);
 
@@ -3007,6 +3056,15 @@ async fn variants_generated() {
     let in_s = t.get_pub(&format!("/items/{}", small["slug"].as_str().unwrap())).await;
     assert_eq!((in_m["in_stock"].clone(), in_s["in_stock"].clone()), (json!(true), json!(false)), "stock per combination");
 
+    // declare-lists: the options are rows of an option and a value; another key, a map and a row without its value are refused.
+    for bad in [
+        json!({"options": [{"option": "Size", "value": "S", "price": "1"}]}),
+        json!({"options": {"Size": ["S"]}}),
+        json!({"options": [{"option": "Size"}]}),
+        json!({"options": [{"option": "Size", "value": "S"}], "disabled": r#"{"Size": ["S"]}"#}),
+    ] {
+        assert!(generate(bad.clone()).await.is_err(), "{bad}");
+    }
     // A disabled value cannot be published by hand.
     let large = t.find_one("WebsiteItem", json!({"variant_of": tee_site["id"], "options.value": "L"})).await;
     let refused = t.k.update(&t.ctx, "WebsiteItem", uid(&large), obj(json!({"published": true})), None).await.unwrap_err();
@@ -3057,7 +3115,7 @@ async fn old_workspace() {
     // The edit's refund reason, and the upkeep's new steps.
     let c = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "old-c@example.com", "fakepay", "old-c-0001").await;
     pay(&t, &t.ctx, c.request.unwrap(), c.total, "fp_old_c").await;
-    t.k.run_action(&t.ctx, "SalesOrder", c.so, "web_update_items", json!({"changes": r#"[{"line": 1, "qty": "1"}]"#}))
+    t.k.run_action(&t.ctx, "SalesOrder", c.so, "web_update_items", json!({"changes": [{"line": 1, "qty": "1"}]}))
         .await
         .expect("edited without the seeded reason");
     assert_eq!(t.count("OrderRefund", json!({"sales_order": c.so.to_string(), "kind": "Adjustment"})).await, 1);
@@ -3333,7 +3391,7 @@ async fn change_preview() {
     let a = place(&t, json!([{"item": "blue-mug", "qty": 2}]), "prev-a@example.com", "fakepay", "prev-a-0001").await;
     assert_eq!(a.total, n("590"), "500 at 18%, delivery free");
     let mails_before = mails(&t, "prev-a@example.com").await.len();
-    let cut = json!({"changes": r#"[{"line": 1, "qty": "1"}]"#});
+    let cut = json!({"changes": [{"line": 1, "qty": "1"}]});
     let seen = preview(a.so, cut.clone()).await.expect("previewed");
     untouched(a.so, a.total, 1).await;
     assert_eq!(mails(&t, "prev-a@example.com").await.len(), mails_before, "the shopper was told nothing");
@@ -3376,7 +3434,7 @@ async fn change_preview() {
     let b = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 1}]), "prev-b@example.com", "fakepay", "prev-b-0001").await;
     assert_eq!(b.total, n("767"), "(250 + 400) at 18%, delivery free from 500: 650 + 0");
     pay(&t, &t.ctx, b.request.unwrap(), b.total, "fp_prev_b").await;
-    let take = json!({"changes": r#"[{"line": 2, "qty": "0"}]"#});
+    let take = json!({"changes": [{"line": 2, "qty": "0"}]});
     let seen = preview(b.so, take.clone()).await.expect("previewed");
     untouched(b.so, b.total, 1).await;
     assert_eq!(seen["settlement"]["kind"], json!("refund"));
@@ -3388,7 +3446,7 @@ async fn change_preview() {
     t.k.run_action(&fakepay, "OrderRefund", uid(&refund), "refund_done", json!({"refund_reference": "re_prev"})).await.expect("sent back");
 
     // ───────────── what the save refuses, the preview refuses; and only the desk asks ─────────────
-    let refused = preview(a.so, json!({"changes": r#"[{"line": 1, "qty": "-1"}]"#})).await;
+    let refused = preview(a.so, json!({"changes": [{"line": 1, "qty": "-1"}]})).await;
     assert!(matches!(refused, Err(Error::Validation(_))), "a change the save refuses, the preview refuses: {refused:?}");
     untouched(a.so, dec(&t.get("SalesOrder", a.so).await["rounded_total"]), 3).await;
     let far = preview(a.so, json!({"address": {"line1": "1 Rue", "city": "Goa", "state": "Goa", "postal_code": "403001", "country": "IN"}})).await;
@@ -4687,4 +4745,340 @@ async fn attributes_and_facets() {
     t.k.update(&t.ctx, "WebsiteItem", tee_wi, obj(json!({"published": false})), None).await.expect("unpublished");
     let left = flat(&facets("/catalog".into()).await);
     assert!(!left.iter().any(|f| f.1 == "Cotton" || f.0 == "Size") && left.contains(&("Brand".into(), "Acme".into(), 1, false)), "{left:?}");
+}
+
+#[test]
+fn site_session_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(site_session()).await.unwrap() });
+}
+
+/// A shopper signed in on the storefront's own host (S4-C1): the platform hands the package their customer self
+/// (`Kernel::customer_ctx`: `outside`, portal roles only, a member who shops included). The public pages and the
+/// public routes serve them as anyone; their own orders, invoices and account are read as them; the desk is not theirs.
+async fn site_session() {
+    let Shop { t, tenant, mug, .. } = small_shop("site-session").await;
+    let customer_self = |email: &'static str, name: &'static str, roles: Vec<String>| {
+        let (k, admin) = (t.k.clone(), t.ctx.clone());
+        async move {
+            let u = k.create_user(&admin, email, name, Some("Correct-Horse-9"), &roles, false).await.unwrap();
+            k.customer_ctx(tenant, u, None, "site-session".into(), None).await.unwrap()
+        }
+    };
+    let asha = customer_self("asha.s@example.com", "Asha Shah", vec![]).await;
+    let ravi = customer_self("ravi.s@example.com", "Ravi Sen", vec![]).await;
+    let member = customer_self("manager.s@shop.test", "Store Manager", vec!["Website Manager".to_string()]).await;
+    assert!(asha.outside && ravi.outside && member.outside, "a customer self is outside, a member who shops included");
+    let cod = json!({"payment_method": "Cash on Delivery", "accept_terms": true});
+    let order = |who: &Ctx, email: &'static str, name: &'static str, key: &'static str| {
+        let (t, cod, who) = (&t, cod.clone(), who.clone());
+        async move {
+            let (cart, _) = t.new_cart(Some(&who), json!([{"item": "blue-mug", "qty": 1}])).await;
+            t.ok(Some(&who), "PUT", "/cart/details", &[("x-cart-token", cart.as_str())], Some(details(email, name, "IN"))).await;
+            let done = t.checkout(Some(&who), &cart, key, cod).await.expect("a signed-in checkout");
+            done["order"]["number"].as_str().unwrap().to_string()
+        }
+    };
+    let asha_order = order(&asha, "asha.s@example.com", "Asha Shah", "site-asha-0001").await;
+    let ravi_order = order(&ravi, "ravi.s@example.com", "Ravi Sen", "site-ravi-0001").await;
+
+    // ───────────── site_session_shows_own_orders ─────────────
+    let me = t.ok(Some(&asha), "GET", "/me", &[], None).await;
+    assert_eq!((me["signed_in"].clone(), me["name"].clone()), (json!(true), json!("Asha Shah")), "{me}");
+    assert_eq!(t.ok(None, "GET", "/me", &[], None).await["signed_in"], json!(false), "nobody signed in");
+    let mine = t.ok(Some(&asha), "GET", "/orders", &[], None).await;
+    let numbers: Vec<&Value> = mine["orders"].as_array().unwrap().iter().map(|o| &o["number"]).collect();
+    assert_eq!(numbers, vec![&json!(asha_order)], "{mine}");
+    let detail = t.ok(Some(&asha), "GET", &format!("/orders/{asha_order}"), &[], None).await;
+    assert_eq!(detail["order"]["number"], json!(asha_order));
+    assert_eq!(t.ok(Some(&asha), "GET", "/invoices", &[], None).await["invoices"], json!([]));
+    assert!(matches!(t.call(None, "GET", "/orders", &[], None).await, Err(Error::Unauthorized(_))), "signed out: sign in");
+    assert!(matches!(t.call(Some(&asha), "GET", "/subscriptions", &[], None).await, Err(Error::NotFound(_))), "Store Subscriptions is not installed");
+
+    // ───────────── commerce_site_session_two_customers ─────────────
+    for (who, other) in [(&asha, &ravi_order), (&ravi, &asha_order)] {
+        let seen = t.call(Some(who), "GET", &format!("/orders/{other}"), &[], None).await;
+        assert!(matches!(seen, Err(Error::NotFound(_))), "another customer's order is not found: {seen:?}");
+        let again = t.call(Some(who), "POST", &format!("/orders/{other}/reorder"), &[], None).await;
+        assert!(matches!(again, Err(Error::NotFound(_))), "nor reordered: {again:?}");
+        let pay = t.call(Some(who), "POST", &format!("/orders/{other}/pay"), &[], Some(json!({"payment_method": "Cash on Delivery"}))).await;
+        assert!(matches!(pay, Err(Error::NotFound(_))), "nor paid: {pay:?}");
+    }
+    let his = t.ok(Some(&ravi), "GET", "/orders", &[], None).await;
+    assert_eq!(his["orders"].as_array().unwrap().len(), 1, "{his}");
+    assert_eq!(his["orders"][0]["number"], json!(ravi_order));
+    let staff_view = t.ok(Some(&member), "GET", "/orders", &[], None).await;
+    assert_eq!(staff_view["orders"], json!([]), "a member who shops is a customer there: no staff reach to anyone's orders");
+
+    // ───────────── desk_routes_refuse_customers_on_site_host ─────────────
+    let manager = person(&t, "desk.s@shop.test", &["Website Manager"]).await;
+    for route in ["/desk/refund-plan", "/desk/change-preview"] {
+        for who in [&asha, &member] {
+            let refused = t.call(Some(who), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
+            assert!(matches!(refused, Err(Error::Forbidden(_))), "{route} is the desk's: {refused:?}");
+        }
+        let desk = t.call(Some(&manager), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
+        assert!(!matches!(desk, Err(Error::Forbidden(_)) | Err(Error::Unauthorized(_))), "the desk's own member gets past the guard: {desk:?}");
+    }
+
+    // ───────────── the public pages are the same for everyone ─────────────
+    let page = |user: Option<&Ctx>, path: &str, languages: Option<&str>| {
+        let mut headers = Map::new();
+        headers.insert("x-ferrum-site-api".into(), json!("/api/site/site-session/commerce"));
+        headers.insert("x-ferrum-site-origin".into(), json!("https://shop.example.com"));
+        if let Some(l) = languages {
+            headers.insert("x-ferrum-languages".into(), json!(l));
+        }
+        let req = SiteRequest {
+            tenant,
+            user: user.cloned(),
+            method: "GET".into(),
+            path: format!("/_site{path}"),
+            query: Map::new(),
+            headers,
+            body: vec![],
+            client_ip: "203.0.113.7".into(),
+        };
+        let (site, k) = (t.site.clone(), t.k.clone());
+        async move {
+            let r = site.handle(&k, req).await.expect("the page");
+            (r.status, String::from_utf8(r.body).unwrap())
+        }
+    };
+    for path in ["/", "/p/blue-mug", "/cart", "/account"] {
+        let (a, b) = (page(None, path, None).await, page(Some(&asha), path, None).await);
+        assert_eq!(a, b, "{path}: a signed-in customer is served the page as anyone, which a shared cache may keep");
+    }
+    let (_, account) = page(Some(&asha), "/account", None).await;
+    assert!(
+        account.contains(r#"data-view="account""#) && account.contains(r#"href="/_auth/sign-in?next=/account""#) && account.contains("data-account"),
+        "{account}"
+    );
+    assert!(!account.contains("Asha Shah") && !account.contains("asha.s@example.com"), "no customer's name in a page");
+    let (_, languages) = page(None, "/", Some("fr,en")).await;
+    assert!(languages.contains(r#"<html lang="en""#), "the first of what the browser asked for that the store offers");
+
+    // ───────────── the store's brand is on its pages ─────────────
+    let brand = t.insert("Brand", json!({"brand_name": "Acme Shop", "primary_color": "#2f5bea"})).await;
+    let settings = uid(&t.find_one("StoreSettings", json!({})).await);
+    t.k.update(&t.ctx, "StoreSettings", settings, obj(json!({"brand": brand["id"]})), None).await.expect("a brand named");
+    let (_, branded) = page(None, "/", None).await;
+    assert!(branded.contains(&format!("/_brand/site-session/{}.css", sid(&brand))), "{branded}");
+
+    // ───────────── signed_in_cart_gets_customer_prices ─────────────
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let wholesale = t.insert("PriceList", json!({"price_list_name": "Wholesale", "currency": inr["id"], "selling": true})).await;
+    t.insert("ItemPrice", json!({"item": mug.to_string(), "price_list": wholesale["id"], "rate": "200"})).await;
+    t.insert("Customer", json!({"customer_name": "Trade Buyer", "email": "trade.s@example.com", "default_price_list": wholesale["id"]})).await;
+    let trade = customer_self("trade.s@example.com", "Trade Buyer", vec![]).await;
+    let (_, view) = t.new_cart(Some(&trade), json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("200"), "their own price list, not the store's 250");
+    let (_, view) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("250"), "anyone else pays the store's");
+    let (_, view) = t.new_cart(Some(&asha), json!([{"item": "blue-mug", "qty": 1}])).await;
+    assert_eq!(dec(&view["totals"]["subtotal"]), n("250"), "a signed-in customer with no price list of their own pays the store's");
+}
+
+#[test]
+fn report_choices_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(report_choices()).await.unwrap() });
+}
+
+/// K0-7: a report groups by, and shows, only what the caller may read.
+async fn report_choices() {
+    let Shop { t, cid, .. } = small_shop("report-choices").await;
+    place(&t, json!([{"item": "blue-mug", "qty": 1}]), "k07@example.com", "Cash on Delivery", "k07-a-0001").await;
+    let rule = |v: Value| serde_json::from_value::<PermissionDef>(v).unwrap();
+    // Someone who runs the reports but whose rules hide an order's date and a cart's last activity.
+    for r in [
+        json!({"entity": "SalesOrder", "read": true, "hide": ["posting_date"]}),
+        json!({"entity": "Company", "read": true}),
+        json!({"entity": "Item", "read": true}),
+        json!({"entity": "StoreSettings", "read": true}),
+        json!({"entity": "ShoppingCart", "read": true, "hide": ["last_activity"]}),
+        json!({"entity": "ItemCategory", "read": true}),
+        json!({"entity": "WebsiteItem", "read": true}),
+    ] {
+        t.k.set_role_permission(&t.ctx, "Store Analyst", &rule(r)).await.expect("the analyst's rules");
+    }
+    let analyst = person(&t, "analyst.k07@shop.test", &["Store Analyst"]).await;
+    let run = |who: &Ctx, name: &'static str, group: Option<&'static str>| {
+        let (k, who, cid) = (t.k.clone(), who.clone(), cid.to_string());
+        async move {
+            let mut p: HashMap<String, String> = HashMap::from([("company".to_string(), cid)]);
+            if let Some(g) = group {
+                p.insert("group_by".into(), g.into());
+            }
+            ferrum_domain::reports::run(&k, &who, name, &p).await
+        }
+    };
+    // a_report_refuses_grouping_by_a_field_the_caller_cannot_read
+    let refused = run(&analyst, "web_sales", Some("Day")).await;
+    assert!(matches!(refused, Err(Error::Forbidden(ref m)) if m.contains("posting_date")), "{refused:?}");
+    run(&t.ctx, "web_sales", Some("Day")).await.expect("whoever reads the date groups by it");
+    run(&analyst, "web_sales", Some("Item")).await.expect("an item's name they read");
+    // a_report_s_default_falls_back_to_a_readable_grouping: none asked for, the first they may read.
+    let theirs = run(&analyst, "web_sales", None).await.expect("by item");
+    let names = |v: &Value| v["columns"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    assert!(!names(&theirs).contains(&"day".to_string()) && names(&theirs).contains(&"name".to_string()), "{theirs}");
+    let all = run(&t.ctx, "web_sales", Some("Item")).await.unwrap();
+    assert_eq!(theirs["totals"]["revenue"], all["totals"]["revenue"], "the same sales, grouped by item");
+    let by_default = run(&t.ctx, "web_sales", None).await.unwrap();
+    assert!(names(&by_default).contains(&"day".to_string()), "whoever reads the date gets the day by default");
+    // a_report_leaves_out_columns_the_caller_cannot_read
+    t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    t.sql("update e_shopping_cart set status = 'Abandoned', last_activity = now() where status = 'Open'").await;
+    let carts = run(&analyst, "abandoned_carts", None).await.expect("abandoned carts");
+    assert!(!names(&carts).contains(&"last_activity".to_string()) && names(&carts).contains(&"status".to_string()), "{carts}");
+    assert!(carts["rows"].as_array().unwrap().iter().all(|r| r.get("last_activity").is_none()), "no activity in a row: {carts}");
+    let full = run(&t.ctx, "abandoned_carts", None).await.unwrap();
+    assert!(names(&full).contains(&"last_activity".to_string()) && full["rows"][0].get("last_activity").is_some(), "{full}");
+}
+
+#[test]
+fn without_telecom_cash_on_delivery_is_offered_as_today_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(cash_on_delivery_without_telecom()).await.unwrap() });
+}
+
+/// COM-OTP, `without_telecom_cash_on_delivery_is_offered_as_today`: with the Telecom connector not installed the store
+/// asks for no phone check, the phone-check operations refuse, and a cash-on-delivery order is placed as it always was.
+async fn cash_on_delivery_without_telecom() {
+    let Shop { t, .. } = small_shop("cod-without-telecom").await;
+    assert_eq!(t.get_pub("/store").await["phone_check"], json!(false));
+    let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(details("cod@example.com", "Asha Rao", "IN"))).await;
+    let asked = t.cart(&cart, "POST", "/cart/phone-check", Some(json!({}))).await;
+    assert!(asked.is_err(), "no phone check is asked for here: {asked:?}");
+    let done = t.checkout(None, &cart, "cod-plain-0001", json!({"payment_method": "Cash on Delivery", "accept_terms": true})).await.expect("placed");
+    let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
+    assert!(t.get("SalesOrder", so).await.get("commerce_phone_verification").is_none_or(Value::is_null));
+}
+
+#[test]
+fn cash_on_delivery_needs_an_approved_verification_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(cash_on_delivery_with_telecom()).await.unwrap() });
+}
+
+/// Every job due, and those waiting for their moment too (one scenario at a time runs in this database).
+async fn run_all_jobs(k: &Kernel) {
+    for _ in 0..10 {
+        let mut tx = k.db.system_tx().await.expect("tx");
+        sqlx::query("update job set run_at = now() where status = 'queued' and run_at > now()").execute(&mut *tx).await.expect("jobs due");
+        tx.commit().await.expect("commit");
+        let mut ran = 0;
+        while let Ok(n) = k.run_jobs_once(4).await {
+            if n == 0 {
+                break;
+            }
+            ran += n;
+        }
+        if ran == 0 {
+            return;
+        }
+    }
+}
+
+/// `ctx` as a person at a screen (the platform's test kit's `at_screen`).
+async fn at_screen(k: &Kernel, ctx: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Cookie });
+    k.request_ctx_as(ctx.tenant, ctx.user, None, ctx.request_id.clone(), &entry, true).await.expect("at a screen")
+}
+
+/// The code Telecom's simulator sent for a verification, read as its sandbox console shows the text that went out.
+async fn code_sent(t: &T, verification: &str) -> String {
+    run_all_jobs(&t.k).await;
+    let v = t.get("TelecomVerification", verification.parse().unwrap()).await;
+    let role = "Telecom Manager".to_string();
+    let email = format!("mgr-{}@shop.test", Uuid::now_v7().simple());
+    let user = t.k.create_user(&t.ctx, &email, "Telecom Manager", None, &[role], false).await.expect("a manager");
+    let mgr = t.k.load_ctx(t.ctx.tenant, user, None, "it".into()).await.expect("ctx");
+    let mgr = at_screen(&t.k, &mgr).await;
+    let site = t.k.hooks.site("telecom").cloned().expect("telecom's site");
+    let req = SiteRequest {
+        tenant: t.ctx.tenant,
+        user: Some(mgr),
+        method: "GET".into(),
+        path: format!("/sim/messages/{}/as-sent", v["last_message"].as_str().expect("a message")),
+        query: Map::new(),
+        headers: Map::new(),
+        body: vec![],
+        client_ip: "10.1.2.3".into(),
+    };
+    let r = site.handle(&t.k, req).await.expect("the text as sent");
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    body["text"].as_str().expect("its text").chars().filter(char::is_ascii_digit).collect()
+}
+
+/// COM-OTP, `cash_on_delivery_needs_an_approved_verification`: with Telecom and the Phone Check connector installed and
+/// the store asking, cash on delivery is refused until the code sent to the cart's phone is approved; a wrong code does
+/// not approve; a number changed after the check is refused; the order records the verification; one check places one
+/// order (the cart reopened behind the store's back is refused a second order on the same check).
+async fn cash_on_delivery_with_telecom() {
+    ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
+    let k = fresh_kernel_with(true).await;
+    let Shop { t, tenant, .. } =
+        shop_on(k, "cod-telecom", &["commerce", "telecom", "commerce_telecom"], json!({"fiscal_year_start_month": 4, "timezone": "UTC"})).await;
+    // The simulator, open on this installation, connected as the text channel by Telecom's upkeep (or by its administrator).
+    ferrum_app_telecom::maintenance(&t.k, tenant).await.expect("telecom's upkeep");
+    run_all_jobs(&t.k).await;
+    let account = t.find_one("TelecomAccount", json!({})).await;
+    if account["default_text_sender"].is_null() {
+        let admin = at_screen(&t.k, &t.ctx).await;
+        t.k.run_action(&admin, "TelecomAccount", uid(&account), "connect_channels", json!({"kinds": "text"})).await.expect("connect");
+        run_all_jobs(&t.k).await;
+    }
+    let settings = t.find_one("StoreSettings", json!({})).await;
+    t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"cotp_check_phone": true})), None).await.expect("the store asks");
+    assert_eq!(t.get_pub("/store").await["phone_check"], json!(true));
+
+    let phone = "+447700900300";
+    let cod = json!({"payment_method": "Cash on Delivery", "accept_terms": true});
+    let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    let mut d = details("cod@example.com", "Asha Rao", "IN");
+    d["phone"] = json!(phone);
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(d.clone())).await;
+    let unchecked = t.checkout(None, &cart, "cod-tel-0001", cod.clone()).await;
+    assert!(field_error(&unchecked, "phone_verification").contains("check your phone"), "{unchecked:?}");
+
+    let asked = t.cart_ok(&cart, "POST", "/cart/phone-check", Some(json!({}))).await;
+    let vid = asked["verification"].as_str().expect("a verification").to_string();
+    let code = code_sent(&t, &vid).await;
+    assert!(code.len() >= 4, "a code was sent: {code}");
+    let wrong: String = code.chars().map(|c| if c == '9' { '0' } else { char::from(c as u8 + 1) }).collect();
+    let no = t.cart_ok(&cart, "POST", "/cart/phone-check/code", Some(json!({"code": wrong}))).await;
+    assert_eq!(no["approved"], json!(false), "{no}");
+    let pending = t.checkout(None, &cart, "cod-tel-0002", cod.clone()).await;
+    assert!(field_error(&pending, "phone_verification").contains("not been approved"), "{pending:?}");
+    let yes = t.cart_ok(&cart, "POST", "/cart/phone-check/code", Some(json!({"code": code}))).await;
+    assert_eq!(yes["approved"], json!(true), "{yes}");
+
+    // The number changed after the check: refused until it is the number checked.
+    let mut other = d.clone();
+    other["phone"] = json!("+447700900301");
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(other)).await;
+    let changed = t.checkout(None, &cart, "cod-tel-0003", cod.clone()).await;
+    assert!(field_error(&changed, "phone_verification").contains("phone checked"), "{changed:?}");
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(d)).await;
+
+    let done = t.checkout(None, &cart, "cod-tel-0004", cod.clone()).await.expect("placed once approved");
+    let so = t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await;
+    assert_eq!(so["commerce_phone_verification"], json!(vid), "the order records the check that approved it");
+
+    // One check, one order: the same cart opened again behind the store's back is refused a second order on that check.
+    let hash = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(cart.as_bytes()))
+    };
+    t.sql(&format!("update e_shopping_cart set status = 'Open' where token_hash = '{hash}'")).await;
+    let again = t.checkout(None, &cart, "cod-tel-0005", cod).await;
+    assert!(field_error(&again, "phone_verification").contains("already placed an order"), "{again:?}");
+    assert_eq!(t.count("SalesOrder", json!({"commerce_phone_verification": vid})).await, 1, "one order on one check");
 }

@@ -9,10 +9,10 @@
 
 use crate::catalog::{self, Listing, Sort, decimal_param};
 use crate::checkout;
+use crate::erp::customers_of;
 use crate::store::Store;
 use crate::{cart, edit, orders, refund, subscriptions, token};
 use async_trait::async_trait;
-use ferrum_app_erp::portal::customers_of;
 use ferrum_domain::util::{id, s};
 use ferrum_kernel::capability::{Invocation, Receipt};
 use ferrum_kernel::{Ctx, Error, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, with_retry};
@@ -59,6 +59,16 @@ impl Req<'_> {
 
     fn signed_in(&self) -> Result<&Ctx> {
         self.user.ok_or_else(|| Error::Unauthorized("sign in to see your orders".into()))
+    }
+
+    /// The store's own people at the desk: a member, never a customer signed in on the storefront's host (their context
+    /// is `outside`), who has the shopper's routes and nothing of the desk's.
+    fn desk(&self) -> Result<&Ctx> {
+        let user = self.signed_in()?;
+        if user.outside {
+            return Err(Error::Forbidden("this is the store's desk: a shopper has their own orders and account".into()));
+        }
+        Ok(user)
     }
 
     fn limit(&self, default: i64, max: i64) -> Result<i64> {
@@ -147,6 +157,21 @@ async fn cart_op(k: &Kernel, r: &Req<'_>, act: Option<(&str, Value)>) -> Result<
         let view = cart::view(k, &r.ctx, &mut tx, &store, &cart).await?;
         tx.commit().await?;
         Ok(view)
+    })
+    .await
+}
+
+/// A cart's phone-check operation (`request_phone_check`, `check_phone`: cash on delivery's code, `otp.rs`), answering what
+/// the operation answers, under the request's key.
+async fn phone_op(k: &Kernel, r: &Req<'_>, name: &str, params: Value) -> Result<Value> {
+    let token = r.cart_token()?;
+    let key = request_key(r)?;
+    with_retry(|| async {
+        let mut tx = k.db.tenant_tx(r.ctx.tenant).await?;
+        let cid = cart_id(&mut tx, r.ctx.tenant, token).await?;
+        let done = invoke(k, r, &mut tx, &format!("{CART}.{name}"), json!({"id": cid, "params": params.clone()}), format!("{cid}:{key}")).await?;
+        tx.commit().await?;
+        Ok(done.result)
     })
     .await
 }
@@ -374,6 +399,9 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         ("DELETE", ["cart", "coupon"]) => ok(cart_op(k, r, Some(("remove_code", json!({})))).await?),
         ("DELETE", ["cart", "codes", code]) => ok(cart_op(k, r, Some(("remove_code", json!({"code": code})))).await?),
         ("GET", ["cart", "shipping-options"]) => ok(shipping_options(k, r).await?),
+        // Cash on delivery's phone check, where the store asks for it: a code to the cart's phone, then the code.
+        ("POST", ["cart", "phone-check"]) => ok(phone_op(k, r, "request_phone_check", json!({"channel": r.body()?.get("channel")})).await?),
+        ("POST", ["cart", "phone-check", "code"]) => ok(phone_op(k, r, "check_phone", json!({"code": text(&r.body()?, "code")?})).await?),
         ("PUT", ["cart", "shipping"]) => {
             let rule = text(&r.body()?, "shipping_method")?.to_string();
             ok(cart_op(k, r, Some(("set_shipping", json!({"shipping_method": rule})))).await?)
@@ -388,14 +416,20 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         }
         // The store's people, at the desk: what may come back on an order, and what a choice comes to.
         ("POST", ["desk", "refund-plan"]) => {
-            let user = r.signed_in()?;
+            let user = r.desk()?;
             ok(refund::plan(k, user, &r.ctx, &r.body()?).await?)
         }
         // What the desk's change of an order would do, worked out by the save's own code and thrown away.
         ("POST", ["desk", "change-preview"]) => {
-            let user = r.signed_in()?;
+            let user = r.desk()?;
             ok(edit::preview(k, user, &r.body()?).await?)
         }
+        // Who the storefront knows the shopper as: what its header shows ("Your account", or their name and Sign out).
+        // Public pages are the same for everyone, so the script asks.
+        ("GET", ["me"]) => ok(match r.user {
+            Some(u) => json!({"signed_in": true, "name": if u.full_name.trim().is_empty() { u.email.clone() } else { u.full_name.clone() }}),
+            None => json!({"signed_in": false, "name": null}),
+        }),
         ("GET", ["orders"]) => {
             let user = r.signed_in()?;
             ok(orders::own_documents(k, &r.ctx, user, "SalesOrder", r.query("cursor").map(str::to_string)).await?)

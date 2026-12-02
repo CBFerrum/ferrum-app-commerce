@@ -40,8 +40,8 @@ describe("the values and the limits", () => {
 
 describe("what is asked of the server", () => {
   it("is JSON text of the options, and of what is not sold when something is not", () => {
-    expect(params([sizes, colours], {})).toEqual({ options: '{"Size":["S","M","L"],"Colour":["Red","Blue"]}', disabled: undefined });
-    expect(params([sizes, colours], { Size: ["L"] })).toEqual({ options: '{"Size":["S","M","L"],"Colour":["Red","Blue"]}', disabled: '{"Size":["L"]}' });
+    expect(params([sizes, colours], {})).toEqual({ options: [{ option: "Size", value: "S" }, { option: "Size", value: "M" }, { option: "Size", value: "L" }, { option: "Colour", value: "Red" }, { option: "Colour", value: "Blue" }], disabled: undefined });
+    expect(params([sizes, colours], { Size: ["L"] })).toEqual({ options: [{ option: "Size", value: "S" }, { option: "Size", value: "M" }, { option: "Size", value: "L" }, { option: "Colour", value: "Red" }, { option: "Colour", value: "Blue" }], disabled: [{ option: "Size", value: "L" }] });
   });
 
   it("says what was made from the server's answer", () => {

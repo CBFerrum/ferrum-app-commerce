@@ -62,7 +62,8 @@ async function call(method, path, body, headers = {}) {
   try {
     r = await fetch(`${API}${path}`, {
       method,
-      credentials: "omit",
+      // The shopper's own session (the store's host only) says who is signed in; the cart's token is what names the cart.
+      credentials: "same-origin",
       headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-cart-token": token } : {}), ...headers },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -481,6 +482,32 @@ function stepsBar(step) {
   return h("ol", { class: "steps", "aria-label": t("steps.label") }, h("li", { class: step > 1 ? "done" : "", "aria-current": step === 1 ? "step" : null, text: t("steps.details") }), h("li", { "aria-current": step === 2 ? "step" : null, text: t("steps.payment") }));
 }
 
+/** Cash on delivery's phone check, where the store asks for it: a code sent to the phone on the cart, then the code entered. */
+function phonePanel() {
+  const status = h("p", { class: "muted", role: "status" });
+  const input = h("input", { name: "phone.code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "12", "aria-label": t("phone.code") });
+  const send = h("button", { type: "button", class: "quiet", text: t("phone.send") });
+  const verify = h("button", { type: "button", text: t("phone.check") });
+  const say = (text, bad) => {
+    status.textContent = text;
+    status.className = bad ? "error" : "muted";
+    announce(text);
+  };
+  const run = async (button, path, body, done) => {
+    button.disabled = true;
+    try {
+      done(await call("POST", path, body, { "idempotency-key": crypto.randomUUID() }));
+    } catch (e) {
+      say(e.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  send.addEventListener("click", () => run(send, "/cart/phone-check", {}, () => say(t("phone.sent"))));
+  verify.addEventListener("click", () => run(verify, "/cart/phone-check/code", { code: input.value.trim() }, (r) => say(r.approved ? t("phone.approved") : t("phone.wrong"), !r.approved)));
+  return h("fieldset", { class: "panel phone-check", hidden: true }, h("legend", { text: t("phone.title") }), h("p", { class: "muted", text: t("phone.hint") }), h("div", { class: "row" }, send), h("div", { class: "row" }, input, verify), status);
+}
+
 async function checkoutView(root) {
   let cart, shop;
   let countries = [];
@@ -658,6 +685,7 @@ async function checkoutView(root) {
       if (!has && cardOnly.querySelector("input").checked) form.querySelector('input[name=method]:not([value=""])')?.click();
     });
     refreshLabel();
+    const phoneBox = shop.phone_check ? phonePanel() : null;
     const form = h(
       "form",
       { class: "panel" },
@@ -669,9 +697,16 @@ async function checkoutView(root) {
           ? [cardOnly, h("p", { class: "muted", text: t("payment.card_only") })]
           : h("p", { class: "error", text: t("payment.none_order") }),
       shop.terms_url ? h("label", { class: "choice" }, h("input", { type: "checkbox", name: "terms", required: true }), h("span", {}, `${t("terms.accept")} `, h("a", { href: shop.terms_url, target: "_blank", rel: "noopener", text: t("terms.link") }))) : null,
+      phoneBox,
       summaryBox,
       h("p", {}, place),
     );
+    // The phone check is cash on delivery's: shown while that is the method chosen.
+    if (phoneBox) {
+      const showPhone = () => (phoneBox.hidden = form.elements.method?.value !== "Cash on Delivery");
+      form.addEventListener("change", showPhone);
+      showPhone();
+    }
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       // A second press while the first is being sent sends nothing.
@@ -909,6 +944,9 @@ function findOrder(root, message) {
   root.replaceChildren(h("div", { class: "state" }, h("h2", { text: t("find.title") }), h("p", { class: "muted", text: message }), form, h("p", {}, h("a", { href: "/", text: t("find.back") }))));
 }
 
+/** One line of an order, as a shopper sees it. */
+const orderLine = (order) => (l) => h("li", { class: "line" }, h("span", { class: "img none", "aria-hidden": "true" }), h("div", { class: "info" }, l.item ? h("a", { href: `/p/${encodeURIComponent(l.item)}`, text: l.title ?? l.item }) : h("span", { text: l.title ?? "" }), h("span", { class: "muted", text: t("line.times", { qty: l.qty, price: money(l.price, order.currency) }) }), l.ships_from ? h("span", { class: "later", text: t("line.ships_from", { date: l.ships_from }) }) : null), h("strong", { class: "amount", text: money(l.amount, order.currency) }));
+
 async function orderView(root) {
   const o = wanted();
   if (!o?.number || !o?.token) return findOrder(root, t("find.open"));
@@ -926,7 +964,7 @@ async function orderView(root) {
     const due = (order.payments ?? []).find((p) => p.status === "Initiated" && p.gateway !== "Gift Card");
     const more = difference(order);
     const where = order.shipping_address ? t("order.delivering_to", { place: order.shipping_address.replaceAll("\n", ", ") }) : order.ship_to ? t("order.delivering_to", { place: order.ship_to }) : null;
-    const lines = (order.items ?? []).map((l) => h("li", { class: "line" }, h("span", { class: "img none", "aria-hidden": "true" }), h("div", { class: "info" }, l.item ? h("a", { href: `/p/${encodeURIComponent(l.item)}`, text: l.title ?? l.item }) : h("span", { text: l.title ?? "" }), h("span", { class: "muted", text: t("line.times", { qty: l.qty, price: money(l.price, order.currency) }) }), l.ships_from ? h("span", { class: "later", text: t("line.ships_from", { date: l.ships_from }) }) : null), h("strong", { class: "amount", text: money(l.amount, order.currency) })));
+    const lines = (order.items ?? []).map(orderLine(order));
     const share = h(
       "div",
       { class: "share" },
@@ -976,6 +1014,133 @@ async function orderView(root) {
     due = await again();
   }
   document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && void again());
+}
+
+// ───────────────────────── the shopper's account ─────────────────────────
+
+const SIGN_IN = "/_auth/sign-in?next=/account";
+
+/** Who the store knows the shopper as; null when nobody is signed in here (or the store cannot say). */
+async function whoami() {
+  try {
+    const me = await call("GET", "/me");
+    return me?.signed_in ? me : null;
+  } catch {
+    return null;
+  }
+}
+
+async function signOut(ev) {
+  const button = ev.currentTarget;
+  button.disabled = true;
+  try {
+    const r = await fetch("/_auth/sign-out", { method: "POST", credentials: "same-origin" });
+    if (!r.ok && !r.redirected) throw new Error("refused");
+    location.assign("/");
+  } catch {
+    button.disabled = false;
+    announce(t("account.sign_out_failed"));
+  }
+}
+
+/** The header's "Your account" is the same page for everyone; for a signed-in shopper it becomes their name and Sign out. */
+async function accountLink() {
+  const link = document.querySelector("a[data-account]");
+  const me = link ? await whoami() : null;
+  if (!me) return;
+  link.textContent = me.name;
+  link.setAttribute("href", "/account");
+  link.after(h("button", { type: "button", class: "quiet sign-out", text: t("account.sign_out"), onclick: signOut }));
+}
+
+/** A heading and what it lists, a page at a time. `more(cursor)` answers `{rows, next}`; `draw(row)` makes the row's `li`. */
+function listed(title, empty, more, draw) {
+  const list = h("ul", { class: "lines account-list" });
+  const box = h("section", { class: "account-section", "aria-busy": "true" }, h("h2", { text: title }), skeleton());
+  const load = async (cursor, button) => {
+    if (button) button.disabled = true;
+    try {
+      const { rows, next } = await more(cursor);
+      box.removeAttribute("aria-busy");
+      box.querySelector(".skeleton")?.remove();
+      if (!list.isConnected) box.append(list);
+      button?.remove();
+      if (!rows.length && !cursor) return empty ? box.append(h("p", { class: "muted", text: empty })) : box.remove();
+      list.append(...rows.map(draw));
+      if (next) {
+        const again = h("button", { type: "button", class: "quiet", text: t("account.more") });
+        again.addEventListener("click", () => load(next, again));
+        box.append(again);
+      }
+    } catch (e) {
+      box.removeAttribute("aria-busy");
+      box.querySelector(".skeleton")?.remove();
+      if (button) button.disabled = false;
+      // A part the store does not have (subscriptions without their app) is not shown.
+      if (e.status === 404) return box.remove();
+      box.append(h("p", { class: "error", role: "alert", text: e.message }));
+    }
+  };
+  void load(null, null);
+  return box;
+}
+
+/** One order of the account: its number, day and total, and on request its lines and where it is, or the same goods in a new cart. */
+function accountOrder(o) {
+  const panel = h("div", { class: "detail", hidden: true });
+  const info = h("button", { type: "button", class: "quiet", text: t("account.details"), "aria-expanded": "false" });
+  const again = h("button", { type: "button", class: "quiet", text: t("account.buy_again") });
+  const li = h("li", { class: "order" }, h("div", { class: "info" }, h("strong", { text: t("account.order", { number: o.number }) }), h("span", { class: "muted", text: o.date ?? "" })), h("strong", { class: "amount", text: money(o.grand_total, o.currency) }), h("div", { class: "row" }, info, again), panel);
+  info.addEventListener("click", async () => {
+    const open = panel.hidden;
+    panel.hidden = !open;
+    info.setAttribute("aria-expanded", String(open));
+    if (!open || panel.dataset.loaded) return;
+    panel.setAttribute("aria-busy", "true");
+    try {
+      const { order } = await call("GET", `/orders/${encodeURIComponent(o.number)}`);
+      panel.removeAttribute("aria-busy");
+      panel.dataset.loaded = "1";
+      panel.replaceChildren(h("p", {}, h("span", { class: "status", text: orderWords(order) })), ...shipments(order), ...refunds(order), h("ul", { class: "lines" }, (order.items ?? []).map(orderLine(order))), totals({ ...order, shipping: order.shipping?.method ? { label: order.shipping.method } : null }, [], false));
+    } catch (e) {
+      panel.removeAttribute("aria-busy");
+      panel.replaceChildren(h("p", { class: "error", role: "alert", text: e.message }));
+    }
+  });
+  again.addEventListener("click", async () => {
+    again.disabled = true;
+    try {
+      const made = await call("POST", `/orders/${encodeURIComponent(o.number)}/reorder`);
+      saved.set(CART, made.token);
+      if (!made.skipped?.length) return location.assign("/cart");
+      announce(t("account.skipped", { items: made.skipped.join(", ") }));
+      li.append(h("p", { class: "notice", role: "status" }, `${t("account.skipped", { items: made.skipped.join(", ") })} `, h("a", { href: "/cart", text: t("cart.view") })));
+    } catch (e) {
+      again.disabled = false;
+      li.append(h("p", { class: "error", role: "alert", text: e.message }));
+    }
+  });
+  return li;
+}
+
+async function accountView(root) {
+  const me = await whoami();
+  ready(root);
+  if (!me) return root.replaceChildren(h("div", { class: "state" }, h("p", { class: "muted", text: t("account.signed_out") }), h("p", {}, h("a", { class: "button", href: SIGN_IN, text: t("account.sign_in_button") }))));
+  const page = (path, key) => async (cursor) => {
+    const r = await call("GET", `${path}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    return { rows: r[key] ?? [], next: r.next_cursor ?? null };
+  };
+  root.replaceChildren(
+    h("p", { class: "muted", text: me.name }),
+    listed(t("account.orders"), t("account.no_orders"), page("/orders", "orders"), accountOrder),
+    listed(t("account.invoices"), t("account.no_invoices"), page("/invoices", "invoices"), (i) =>
+      h("li", { class: "order" }, h("div", { class: "info" }, h("strong", { text: t("account.invoice", { number: i.number }) }), h("span", { class: "muted", text: i.date ?? "" }), Number(i.outstanding) > 0 ? h("span", { class: "later", text: t("account.due", { amount: money(i.outstanding, i.currency) }) }) : null), h("strong", { class: "amount", text: money(i.grand_total, i.currency) })),
+    ),
+    listed(t("account.subscriptions"), "", async () => ({ rows: (await call("GET", "/subscriptions")).subscriptions ?? [], next: null }), (s) =>
+      h("li", { class: "order" }, h("div", { class: "info" }, h("strong", { text: t("account.subscription", { number: s.number }) }), s.current_period_end ? h("span", { class: "muted", text: t("account.until", { date: s.current_period_end }) }) : null)),
+    ),
+  );
 }
 
 // ───────────────────────── the language ─────────────────────────
@@ -1208,13 +1373,14 @@ for (const thumb of document.querySelectorAll(".thumbs img")) {
 }
 
 const view = document.getElementById("view");
-const views = { cart: cartView, checkout: checkoutView, order: orderView };
+const views = { cart: cartView, checkout: checkoutView, order: orderView, account: accountView };
 let viewReady;
 if (view && views[view.dataset.view]) {
   viewReady = views[view.dataset.view](view).catch((e) => failed(view, e, () => location.reload()));
 } else {
   viewReady = currentCart().then(showCount, () => {});
 }
+void accountLink();
 // Back to a page from the browser's memory: the cart may have changed since.
 window.addEventListener("pageshow", (ev) => ev.persisted && currentCart().then(showCount, () => {}));
 

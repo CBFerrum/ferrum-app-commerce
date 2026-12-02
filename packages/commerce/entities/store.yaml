@@ -45,6 +45,7 @@
     - {name: allowed_countries, type: table, of: StoreCountry, description: "Countries the store ships to (empty: every country)"}
     - {name: payment_methods, type: table, of: StorePaymentMethod}
     - {name: terms_url, type: url, label: Terms Page, description: Customers must accept these terms at checkout}
+    - {name: brand, type: link, to: Brand, label: Brand, description: "The look of the storefront's pages: colours, logo and typeface. Empty: the address's brand, else the workspace's default brand"}
     - {name: store_url, type: url, label: Storefront URL, description: Payment return addresses must start with it}
     - {name: max_qty_per_line, type: decimal, default: 100, min: "1", label: Maximum Quantity per Item}
     - {name: max_cart_lines, type: int, default: 50, min: 1, max: 500, label: Maximum Items per Cart}
@@ -65,7 +66,7 @@
     - {name: resend_per_day, type: int, default: 3, min: 1, max: 50, label: Same Mail to One Order at Most (a Day), description: "How many times one mail may go to the same order in a day, the first one among them: the desk's Send Mail Again stops there"}
     - {name: store_credit_kind, type: link, to: StoredValueKind, link_filters: {company: {from: company}}, label: Store Credit, description: "The stored value a return is refunded as when the store refunds to store credit; empty: back to the payment"}
   form:
-    - {label: Store, fields: [store_name, company, currency, price_list, tax_template, display_prices_with_tax, store_url, terms_url]}
+    - {label: Store, fields: [store_name, company, currency, price_list, tax_template, display_prices_with_tax, brand, store_url, terms_url]}
     - {label: Stock, fields: [warehouses, fulfilment_warehouse, enforce_stock, show_stock_quantity]}
     - {label: Checkout, fields: [allow_guest_checkout, default_customer_group, allowed_countries, shipping_item, payment_methods, cancel_unpaid_orders, sales_channel, gift_card_kind, store_languages]}
     - {label: After Sales, fields: [cancel_window_hours, cancel_refund, return_window_days, return_shipping_paid_by, restocking_fee_percent, refund_destination, store_credit_kind, out_for_delivery_words, after_sales_text, resend_per_day]}

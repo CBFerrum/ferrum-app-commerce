@@ -30,7 +30,22 @@ pub(crate) fn parse_options(raw: Option<&Value>, field: &str) -> Result<BTreeMap
         Some(Value::String(t)) => serde_json::from_str::<Value>(t).map_err(|_| Error::field(field, "is not a JSON object like {\"Size\": [\"S\", \"M\"]}"))?,
         Some(v) => v.clone(),
     };
-    let Value::Object(map) = value else { return Err(Error::field(field, "must be an object like {\"Size\": [\"S\", \"M\"]}")) };
+    // The declared form: one row `{option, value}` for each value, grouped here by option.
+    let value = match value {
+        Value::Array(rows) => {
+            let mut map = Map::new();
+            for r in &rows {
+                let (Some(o), Some(v)) = (r.get("option").and_then(Value::as_str), r.get("value").and_then(Value::as_str)) else {
+                    return Err(Error::field(field, "each row names an option and a value"));
+                };
+                let Value::Array(vals) = map.entry(o.trim().to_string()).or_insert_with(|| json!([])) else { continue };
+                vals.push(json!(v));
+            }
+            Value::Object(map)
+        }
+        v => v,
+    };
+    let Value::Object(map) = value else { return Err(Error::field(field, "must be a list of {option, value} rows")) };
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, values) in map {
         let Value::Array(list) = values else { return Err(Error::field(field, format!("{name} needs a list of values"))) };
@@ -140,7 +155,7 @@ pub async fn generate(hc: &mut HookCtx<'_>, wi: &Doc, params: &Value) -> Result<
     let options = parse_options(params.get("options"), "options")?;
     let disable = parse_options(params.get("disabled"), "disabled")?;
     if options.is_empty() {
-        return Err(Error::field("options", "name what it comes in, like {\"Size\": [\"S\", \"M\"], \"Colour\": [\"Red\", \"Blue\"]}"));
+        return Err(Error::field("options", "name what it comes in: a row for each value, like Size S, Size M, Colour Red"));
     }
     if options.len() > MAX_OPTIONS || options.values().map(Vec::len).product::<usize>() > MAX_COMBINATIONS {
         return Err(Error::field("options", format!("at most {MAX_OPTIONS} options and {MAX_COMBINATIONS} combinations at once")));
@@ -179,7 +194,8 @@ pub async fn generate(hc: &mut HookCtx<'_>, wi: &Doc, params: &Value) -> Result<
     set(&mut patch, "stk_has_variants", true);
     set(&mut patch, "stk_attributes", Value::Array(attributes.into_iter().map(Value::Object).collect()));
     hc.kernel.update_tx(&actor, hc.tx, "Item", template, patch, None).await?;
-    let chosen: Map<String, Value> = options.iter().map(|(n, v)| (n.clone(), json!(v))).collect();
+    // One row for each chosen value, the list ERP declares for `attributes`.
+    let chosen: Vec<Value> = options.iter().flat_map(|(n, vs)| vs.iter().map(move |v| json!({"attribute": n, "value": v}))).collect();
     let made =
         hc.kernel.run_action_tx(&actor, hc.tx, "Item", template, "make_variants", &json!({"attributes": chosen})).await.map_err(crate::refund::for_person)?;
 
@@ -239,6 +255,14 @@ pub async fn generate(hc: &mut HookCtx<'_>, wi: &Doc, params: &Value) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_come_as_rows_and_group_by_option() {
+        let rows = json!([{"option": "Size", "value": "S"}, {"option": " Size", "value": " M"}, {"option": "Colour", "value": "Red"}, {"option": "Size", "value": "s"}]);
+        let o = parse_options(Some(&rows), "options").unwrap();
+        assert_eq!((o["Size"].clone(), o["Colour"].clone()), (vec!["S".to_string(), "M".to_string()], vec!["Red".to_string()]));
+        assert!(parse_options(Some(&json!([{"option": "Size"}])), "options").is_err(), "a row names its value");
+    }
 
     #[test]
     fn options_are_names_with_values() {

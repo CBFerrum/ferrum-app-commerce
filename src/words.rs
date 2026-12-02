@@ -52,37 +52,9 @@ pub fn offered(setting: Option<&str>) -> Vec<String> {
     out
 }
 
-/// What a browser asks for, in the order it prefers (`de-AT,de;q=0.9,en;q=0.5`): codes in lower case, those it
-/// refuses (`q=0`) left out.
-pub fn accepted(header: &str) -> Vec<String> {
-    let mut asked: Vec<(f32, usize, String)> = header
-        .split(',')
-        .enumerate()
-        .filter_map(|(i, part)| {
-            let mut bits = part.split(';');
-            let code = bits.next()?.trim().to_lowercase();
-            let q = bits.find_map(|b| b.trim().strip_prefix("q=").and_then(|v| v.trim().parse::<f32>().ok())).unwrap_or(1.0);
-            (valid_code(&code) && q > 0.0).then_some((q, i, code))
-        })
-        .collect();
-    asked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    asked.into_iter().map(|(_, _, c)| c).collect()
-}
-
-/// The language a page is written in: the first of `asked` the store offers (by its code, else by its first
-/// part), else the store's default.
-pub fn choose(offered: &[String], asked: &[String]) -> String {
-    let first = |c: &str| c.split('-').next().unwrap_or(c).to_string();
-    for want in asked {
-        if let Some(exact) = offered.iter().find(|o| *o == want) {
-            return exact.clone();
-        }
-        if let Some(near) = offered.iter().find(|o| first(o) == first(want)) {
-            return near.clone();
-        }
-    }
-    offered.first().cloned().unwrap_or_else(|| "en".into())
-}
+/// What a browser asks for, and the language a page is written in among the store's own: the platform's
+/// (`ferrum_kernel::lang`, BD-87), one reading of `Accept-Language` for every public page.
+pub use ferrum_kernel::lang::{accepted, choose};
 
 /// Whether a language is written right to left.
 pub fn right_to_left(code: &str) -> bool {
@@ -209,6 +181,15 @@ mod tests {
         assert_eq!(choose(&store, &[]), "en");
         assert_eq!(choose(&codes(&["hi", "en"]), &codes(&["fr"])), "hi", "the default is the store's first");
         assert!(right_to_left("ar") && right_to_left("he-il") && !right_to_left("en"));
+    }
+
+    #[test]
+    fn uses_kernel_lang() {
+        // The platform reads the header, and chooses among the store's own languages; the store keeps no reading of its own.
+        let header = "de-AT,de;q=0.9,en;q=0.5, fr;q=0";
+        assert_eq!(accepted(header), ferrum_kernel::lang::accepted(header));
+        assert_eq!(choose(&codes(&["en", "de"]), &accepted(header)), "de");
+        assert_eq!(choose(&codes(&["EN", "HI"]), &codes(&["hi"])), "HI", "the store's own spelling is what comes back");
     }
 
     #[test]

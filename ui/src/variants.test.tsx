@@ -92,7 +92,7 @@ describe("the variants builder", () => {
     expect(text()).toContain("Choose a product");
   });
 
-  it("shows the combinations, those not sold, and generates them with the options as JSON", async () => {
+  it("shows the combinations, those not sold, and generates them with the options as rows", async () => {
     await mount();
     expect(text()).toContain("2 variants exist already (1 published)");
     await fill();
@@ -108,7 +108,7 @@ describe("the variants builder", () => {
     await press([...document.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Generate variants").pop() as HTMLButtonElement);
     expect(sent).toHaveLength(1);
     expect(sent[0].url).toContain("/WebsiteItem/w1/actions/generate_variants");
-    expect(sent[0].body).toEqual({ options: '{"Size":["S","M","XL"]}', disabled: '{"Size":["M","XL"]}' });
+    expect(sent[0].body).toEqual({ options: [{ option: "Size", value: "S" }, { option: "Size", value: "M" }, { option: "Size", value: "XL" }], disabled: [{ option: "Size", value: "M" }, { option: "Size", value: "XL" }] });
     expect(text()).toContain("Made 4 website items, 2 of them unpublished");
   });
 

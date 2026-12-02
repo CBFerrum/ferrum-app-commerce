@@ -3,13 +3,13 @@
 //! failed or expired payment.
 //!
 //! A signed-in user acts for the customers ERP's portal finds for their address
-//! (`portal::customers_of`: the customer's own email, or one of its contacts'), never a guest
+//! (`erp::customers_of`, ERP's operation: the customer's own email, or one of its contacts'), never a guest
 //! customer, whose email was never verified, so whoever typed it must not inherit (or expose)
 //! those orders.
 
+use crate::erp::customers_of;
 use crate::store::{Store, valid_gateway};
 use crate::{payment, token};
-use ferrum_app_erp::portal::customers_of;
 use ferrum_domain::util::{b, currency, d, find, get, id, rows, s};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, Filter, Kernel, ListQuery, Op, Result, Tx};

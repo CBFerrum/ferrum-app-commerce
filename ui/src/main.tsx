@@ -5,14 +5,19 @@
 // coupons, shipping, carts, payment requests) as lists and forms in the records frame, with its
 // module in the sidebar under the platform's bar.
 
+import { bootstrap } from "@ferrum/client";
 import { mountApp, setFrameMode } from "@ferrum/records/frame";
-import { COMMERCE_PACKAGES, routes } from "./routes";
+import { PortalOrders } from "./Portal";
+import { COMMERCE_PACKAGES, portalRoutes, routes } from "./routes";
 import "./styles.css";
 
-setFrameMode("app", COMMERCE_PACKAGES);
+/** The page the platform serves this release at, for a customer on the workspace's portal ("Your orders"). */
+const PORTAL = "portal/shop";
+const onPortal = bootstrap()?.app?.entry === PORTAL;
+
+if (!onPortal) setFrameMode("app", COMMERCE_PACKAGES);
 
 mountApp({
-  route: "commerce",
   catalogs: { ar: () => import("./locales/ar.json"), hi: () => import("./locales/hi.json") },
-  routes,
+  ...(onPortal ? { route: PORTAL, routes: portalRoutes(PortalOrders) } : { route: "commerce", routes }),
 });

@@ -3,7 +3,9 @@
 //! revenue is in the company currency; each report sees only what the caller may read.
 
 use async_trait::async_trait;
-use ferrum_domain::reports::{Params, ReportCompany, ReportSource, col, param_def, period, read_tx, resolve_company};
+use ferrum_domain::reports::{
+    Params, ReportCompany, ReportSource, col, param_def, period, read_tx, readable_choice, readable_columns, readable_default, resolve_company,
+};
 use ferrum_domain::util::money;
 use ferrum_kernel::{Action, Ctx, Error, Kernel, Result, Tx, row_scope};
 use rust_decimal::Decimal;
@@ -50,7 +52,7 @@ impl ReportSource for CommerceReports {
             }
             e => e,
         })?;
-        let mut out = match name {
+        let out = match name {
             "web_sales" => web_sales(k, ctx, &mut tx, &co, &p).await?,
             "top_products" => top_products(k, ctx, &mut tx, &co, &p).await?,
             "abandoned_carts" => abandoned(k, ctx, &mut tx, &co, &p).await?,
@@ -59,11 +61,94 @@ impl ReportSource for CommerceReports {
             _ => return Err(Error::NotFound(format!("report {name}"))),
         };
         tx.rollback().await?;
+        // A column that reads a field the caller may not read is left out, with its value in every row.
+        let reads: &[(&str, &str, &str)] = match name {
+            "web_sales" => &[
+                ("day", "SalesOrder", "posting_date"),
+                ("units", "SalesOrder", "items"),
+                ("revenue", "SalesOrder", "base_grand_total"),
+                ("revenue", "SalesOrder", "items"),
+            ],
+            "top_products" => {
+                &[("item_code", "Item", "item_code"), ("title", "WebsiteItem", "title"), ("units", "SalesOrder", "items"), ("revenue", "SalesOrder", "items")]
+            }
+            "abandoned_carts" => &[
+                ("email", "ShoppingCart", "email"),
+                ("name", "ShoppingCart", "contact_name"),
+                ("status", "ShoppingCart", "status"),
+                ("items", "ShoppingCart", "item_count"),
+                ("value", "ShoppingCart", "rounded_total"),
+                ("base_value", "ShoppingCart", "base_grand_total"),
+                ("last_activity", "ShoppingCart", "last_activity"),
+            ],
+            "coupon_usage" => &[
+                ("code", "CouponCode", "code"),
+                ("revenue", "SalesOrder", "base_grand_total"),
+                ("discount", "ShoppingCart", "total_discount"),
+                ("used_count", "CouponCode", "used_count"),
+                ("max_uses", "CouponCode", "max_uses"),
+                ("disabled", "CouponCode", "disabled"),
+            ],
+            _ => &[],
+        };
+        let mut out = readable_output(ctx, out, reads);
         if let Some(m) = out.as_object_mut() {
             m.insert("meta".into(), json!({"company": co.name, "currency": co.currency}));
         }
         Ok(out)
     }
+}
+
+/// The groupings of Web Sales, each with the fields it reads (entity, field): a grouping's totals would tell the values
+/// of those fields, so the caller must be able to read them.
+const GROUPS: [(&str, &[(&str, &str)]); 3] = [
+    ("Day", &[("SalesOrder", "posting_date")]),
+    ("Item", &[("Item", "item_name")]),
+    ("Category", &[("WebsiteItem", "categories"), ("ItemCategory", "category_name")]),
+];
+
+/// The grouping a report runs with: the one asked for, refused when the caller may not read what it reads; none asked
+/// for, the first the caller may read (Day first).
+fn group_of(ctx: &Ctx, asked: Option<&str>) -> Result<&'static str> {
+    match asked.filter(|a| !a.is_empty()) {
+        Some(by) => {
+            let (name, reads) = GROUPS.iter().find(|g| g.0 == by).ok_or_else(|| Error::field("group_by", format!("unknown grouping '{by}'")))?;
+            for (entity, field) in *reads {
+                readable_choice(ctx, entity, field)?;
+            }
+            Ok(*name)
+        }
+        None => GROUPS
+            .iter()
+            .find(|(_, reads)| reads.iter().all(|(entity, field)| readable_default(ctx, entity, &[*field]).is_some()))
+            .map(|g| g.0)
+            .ok_or_else(|| Error::Forbidden("you may read none of the fields this report groups by".into())),
+    }
+}
+
+/// `out` without the columns (`(column, entity, field)`) that read a field the caller may not read, and without their
+/// values in the rows and the totals.
+fn readable_output(ctx: &Ctx, mut out: Value, reads: &[(&str, &str, &str)]) -> Value {
+    let hidden: Vec<&str> = reads
+        .iter()
+        .filter(|(column, entity, field)| readable_columns(ctx, entity, vec![json!({"name": column, "field": field})]).is_empty())
+        .map(|r| r.0)
+        .collect();
+    if hidden.is_empty() {
+        return out;
+    }
+    if let Some(columns) = out.get_mut("columns").and_then(Value::as_array_mut) {
+        columns.retain(|c| !hidden.iter().any(|h| c["name"] == *h));
+    }
+    for rows in out.get_mut("rows").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(row) = rows.as_object_mut() {
+            hidden.iter().for_each(|h| drop(row.remove(*h)));
+        }
+    }
+    if let Some(totals) = out.get_mut("totals").and_then(Value::as_object_mut) {
+        hidden.iter().for_each(|h| drop(totals.remove(*h)));
+    }
+    out
 }
 
 /// Restricts `alias` to the rows of `entity` the caller may read.
@@ -90,7 +175,7 @@ fn not_shipping(qb: &mut QueryBuilder<Postgres>, ctx: &Ctx) {
 
 async fn web_sales(k: &Kernel, ctx: &Ctx, tx: &mut Tx, co: &ReportCompany, p: &Params<'_>) -> Result<Value> {
     let (from, to) = period(p, co)?;
-    let by = p.str("group_by").unwrap_or("Day");
+    let by = group_of(ctx, p.str("group_by"))?;
     let mut qb = QueryBuilder::new("");
     let rows: Vec<(String, i64, Decimal, Decimal)> = match by {
         "Day" => {

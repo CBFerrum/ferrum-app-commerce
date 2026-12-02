@@ -7,7 +7,6 @@ use crate::cart::{self, address_text, goods};
 use crate::catalog::{allocate, available, available_by_warehouse, stock_items};
 use crate::store::Store;
 use crate::{coupon, gift_card, orders, payment, token};
-use ferrum_app_erp::portal;
 use ferrum_domain::util::{b, d, get, id, money, rows, s, set, sys};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, FieldError, Filter, HookCtx, Kernel, Result, Tx, outbox};
@@ -59,10 +58,19 @@ fn from_cart(store: &Store, cart: &Doc) -> Doc {
 /// checkout makes a new guest customer.
 async fn resolve_customer(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart: &Doc, proven: Option<&str>) -> Result<(Uuid, bool)> {
     if let Some(email) = proven {
-        if let Some(c) = portal::customers_of(k, ctx, tx, email).await?.first() {
+        if let Some(c) = crate::erp::customers_of(k, ctx, tx, email).await?.first() {
             return Ok((*c, false));
         }
-        let (c, made) = portal::customer_for(k, ctx, tx, s(cart, "contact_name").unwrap_or(email), Some(email), s(cart, "phone")).await?;
+        let (c, made) = crate::erp::customer_for(
+            k,
+            ctx,
+            tx,
+            &format!("customer-for:{}", s(cart, "id").unwrap_or_default()),
+            s(cart, "contact_name").unwrap_or(email),
+            Some(email),
+            s(cart, "phone"),
+        )
+        .await?;
         if made {
             k.set_values_tx(ctx, tx, "Customer", c, from_cart(store, cart)).await?;
         }
@@ -392,6 +400,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
     if !missing.is_empty() {
         return Err(cart::missing_error(&missing));
     }
+    let phone_check = crate::otp::approved(k, ctx, tx, &store, &cart, gateway).await?;
     verify_lines(k, ctx, tx, &store, &cart).await?;
     if let Some(cid) = id(&cart, "coupon") {
         let locked = k.get_tx(ctx, tx, "CouponCode", cid, true).await?;
@@ -417,6 +426,11 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
             d(&so, "rounded_total").normalize(),
             d(&cart, "rounded_total").normalize()
         )));
+    }
+    if let Some(verification) = phone_check {
+        let mut v = Doc::new();
+        set(&mut v, "commerce_phone_verification", verification.to_string());
+        k.set_values_tx(ctx, tx, "SalesOrder", so_id, v).await?;
     }
     let by_card = match &card {
         Some(card) => gift_card::pay(k, ctx, tx, &store, &so, card, &client_key).await?,
@@ -556,6 +570,7 @@ mod tests {
             payment_methods: vec![],
             terms_url: None,
             store_url: url.map(str::to_string),
+            brand: None,
             max_qty_per_line: Decimal::ONE_HUNDRED,
             max_cart_lines: 50,
             abandon_after_hours: 24,
@@ -566,6 +581,7 @@ mod tests {
             policy: crate::store::Policy::default(),
             resend_per_day: 3,
             languages: vec!["en".into()],
+            phone_check: false,
         }
     }
 

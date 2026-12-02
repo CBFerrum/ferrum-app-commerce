@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.19.2-be185d?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.20.0-be185d?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -39,10 +39,10 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 
 | | |
 |---|---|
-| **Version** | 0.19.2 (packages: `commerce` 0.6.1, Store Subscriptions connector 0.1.0) |
+| **Version** | 0.20.0 (packages: `commerce` 0.6.2, Store Subscriptions connector 0.1.0, Phone Check connector 0.1.0) |
 | **Kind** | Its own interface at `/commerce/` (today, orders desk, returns, money, stock alerts, variants, storefront words) plus a server-rendered storefront and Ferrum's standard lists and forms |
 | **What it adds** | 29 entities (14 records and 15 line tables), 5 roles, 5 reports, 16 message templates, 1 menu, 2 create shortcuts, 3 payment gateway plugins |
-| **Depends on** | Ferrum platform `>=0.4.0, <0.5`; ERP `>=0.31.0` (installing Commerce installs ERP) |
+| **Depends on** | Ferrum platform `>=0.4.0, <0.5`; ERP `>=0.34.0` (installing Commerce installs ERP) |
 | **Works with** | ERP (items, customers, stock, orders, invoices, promotions, gift cards), Finance (subscriptions), Stock Operations (variants), Bookings (deposits), Retail (returns at a till), Campaigns and Mail (events and messages) |
 | **Languages** | Admin in English, Arabic, Hindi; storefront words English with per-language overrides |
 | **Tests** | 72 Rust tests against a real PostgreSQL, 16 interface test files, 27 gateway tests against scripted and mock providers |
@@ -282,9 +282,10 @@ Every minute, one replica at a time: expire overdue payment requests (cancelling
 
 | With | How | Needs |
 |---|---|---|
-| ERP | Items, customers, price lists, stock, sales orders, invoices, promotions, gift cards and store credit are ERP's | ERP 0.31.0 or later |
+| ERP | Items, customers, price lists, stock, sales orders, invoices, promotions, gift cards and store credit are ERP's; finding or making a customer is ERP's operation | ERP 0.34.0 or later |
 | Stripe, PayPal, Razorpay | Built as WebAssembly plugins in `gateways/`; webhooks signed and checked | Your own provider account, keys and webhook |
 | Finance | The Store Subscriptions connector sells plans | Finance installed |
+| Telecom | The Phone Check connector asks for a one-time code before cash on delivery, through Telecom's verification operations | Telecom 0.9 or later installed, and the store's setting on |
 | Stock Operations | Generate Variants | Installed |
 | Bookings and other apps | Ask for a payment or a part refund through the platform's gate: the operations `commerce.sales_invoice.request_payment` on a submitted SalesInvoice and `commerce.payment_request.refund` on a paid PaymentRequest, each once per key | The other app installed |
 | Retail | Returns at a store against Commerce's invoice; the same stock and customers | Retail installed |
@@ -342,7 +343,7 @@ Compared with Shopify, BigCommerce, WooCommerce, Adobe Commerce (Magento) and, a
 Notes. 🟡 for a leader means an app or extension, a higher plan, or only part of the feature. Adobe Commerce 🟡 for open source means its Open Source edition is free but the commercial edition is not; Odoo 🟡 means the Community edition is open source and Enterprise is not.
 
 1. Promotions can bundle (buy and get, bundle prices) and ERP's Stock Operations add-on has product bundles (a non-stock item whose delivery moves its components), but Commerce does not read them: a bundle sells without a check of its components' stock.
-2. The signed-in API has a customer's orders, invoices, reorder and subscriptions; no storefront page signs in yet. Order tracking works by link.
+2. A customer signed in on the store's address has an account page with their orders, invoices, order details and buy again, and their own prices in the cart; saved addresses are not shown there yet. Order tracking also works by link.
 3. The cart carries the delivery country and region and ERP's country rules read them; no automatic tax-rate service, and no tax IDs or exemptions at checkout.
 4. Reviews are written on the product page (or through the API), moderated, marked as a verified purchase and shown there. Not built: photos, helpful votes, the store's replies and mails asking for a review.
 5. Ferrum's Website app serves pages and a blog on its own host; the store's own host serves only the shop.
@@ -373,6 +374,7 @@ Notes. 🟡 for a leader means an app or extension, a higher plan, or only part 
 
 ### ✅ Recently shipped
 
+- [x] **0.20.0**: A shopper signed in on the store's address has their account page (orders, invoices, buy again) and their own prices; the store wears its brand; lists and rows are declared; reports show only what the caller may read; a phone check before cash on delivery where Telecom is installed.
 - [x] **0.19.2**: The web order actions and Generate Variants say what they promise (contracts), for people and agents alike.
 - [x] **0.19.1**: Cart reminders, and the consent other apps act on, only for a signed-in shopper, at their own address.
 - [x] **0.19.0**: Attributes on store items; listings filter by them and say how many items each value has.
@@ -406,8 +408,7 @@ Notes. 🟡 for a leader means an app or extension, a higher plan, or only part 
 **Storefront**
 - [ ] Brand settings: logo, colours, fonts, header, footer and an announcement bar.
 - [ ] A designed home page with banners and featured collections, and navigation menus.
-- [ ] Customer account pages: sign in, order history, saved addresses, reorder, subscriptions.
-- [ ] Product attributes and filters on listings.
+- [ ] Customer account pages: saved addresses (sign in, order history, invoices and buy again are done).
 - [ ] Content pages and a blog on the store's host.
 - [ ] Redirects when a slug changes.
 - [ ] Analytics tags and a cookie-consent banner.
@@ -529,6 +530,7 @@ packages/commerce/         entities (cart, catalog, coupons, payments, refunds, 
                            roles, messages, SQL, and the storefront API notes
 packages/commerce_subscriptions/  the Finance connector's package
 connectors/subscriptions/  the Store Subscriptions connector manifest
+connectors/telecom/        the Phone Check connector manifest
 gateways/                  Stripe, PayPal and Razorpay plugins (WebAssembly) and their shared kit
 src/                       Rust: cart, checkout, payment, refund, shipping, catalog, storefront pages, upkeep
 assets/                    the storefront's script, stylesheet and words
@@ -538,7 +540,7 @@ tests/                     integration tests against a real PostgreSQL
 
 ## 📜 Changelog
 
-Every version is in [CHANGELOG.md](CHANGELOG.md). The latest is **0.19.2**.
+Every version is in [CHANGELOG.md](CHANGELOG.md). The latest is **0.20.0**.
 
 ## 🤝 Contributing
 

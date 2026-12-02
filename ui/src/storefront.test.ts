@@ -190,6 +190,34 @@ describe("the checkout", () => {
     expect(assign).toHaveBeenCalledWith("/order");
   });
 
+  it("asks for a phone check only while cash on delivery is chosen, where the store asks for it", async () => {
+    await toPayment({ "GET /store": { ...store, phone_check: true }, "POST /cart/phone-check": { verification: "v1", state: "Pending" }, "POST /cart/phone-check/code": (b: Body) => ({ approved: b?.code === "123456", state: "Approved" }) });
+    const form = [...document.querySelectorAll("form.panel")].pop() as HTMLFormElement;
+    const box = form.querySelector("fieldset.phone-check") as HTMLElement;
+    expect(box.hidden).toBe(true); // the card is the first method
+    const cash = form.querySelector('input[name=method][value="Cash on Delivery"]') as HTMLInputElement;
+    cash.checked = true;
+    form.dispatchEvent(new Event("change"));
+    expect(box.hidden).toBe(false);
+    (box.querySelector("button.quiet") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("A code is on its way.");
+    (box.querySelector("input") as HTMLInputElement).value = "000000";
+    (box.querySelector("button:not(.quiet)") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("That code did not work");
+    (box.querySelector("input") as HTMLInputElement).value = "123456";
+    (box.querySelector("button:not(.quiet)") as HTMLButtonElement).click();
+    await tick();
+    expect(box.textContent).toContain("Your phone is checked.");
+    expect(calls.filter((c) => c.path === "/cart/phone-check/code").map((c) => c.body)).toEqual([{ code: "000000" }, { code: "123456" }]);
+  });
+
+  it("shows no phone check where the store does not ask for it", async () => {
+    await toPayment({});
+    expect(document.querySelector("fieldset.phone-check")).toBeNull();
+  });
+
   it("puts the card's refusal next to the card, and the order is not placed", async () => {
     await toPayment({ "POST /checkout": { refuse: 422, body: { message: "invalid", fields: [{ field: "gift_card", message: "this card holds nothing to pay with" }] } } });
     const form = [...document.querySelectorAll("form.panel")].pop() as HTMLFormElement;
@@ -483,5 +511,70 @@ describe("the storefront's words", () => {
     expect(document.documentElement.lang).toBe("de");
     // A count is worded as the language counts (here the badge's own phrase, with {n} filled).
     expect(document.querySelector("[data-cart-count]")?.getAttribute("aria-label")).toBe("2 in your cart");
+  });
+});
+
+describe("the shopper's account", () => {
+  const header = `<header class="top"><a class="account" href="/_auth/sign-in?next=/account" data-account>Your account</a></header>`;
+  const mine = { orders: [{ number: "SO-1", date: "2026-11-02", status: "To Deliver", currency: "INR", grand_total: "522" }], next_cursor: null };
+
+  it("keeps the header's link for a visitor and shows a signed-in shopper's name with a way to sign out", async () => {
+    serve({ "GET /me": { signed_in: false, name: null } });
+    await open("/", header);
+    expect((document.querySelector("a[data-account]") as HTMLAnchorElement).getAttribute("href")).toBe("/_auth/sign-in?next=/account");
+    expect(document.querySelector("button.sign-out")).toBeNull();
+    serve({ "GET /me": { signed_in: true, name: "Asha Rao" } });
+    await open("/", header);
+    await tick();
+    expect((document.querySelector("a[data-account]") as HTMLAnchorElement).textContent).toBe("Asha Rao");
+    expect(document.querySelector("button.sign-out")?.textContent).toBe("Sign out");
+  });
+
+  it("asks as the shopper: the calls carry their own session and the page says to sign in when there is none", async () => {
+    const seen: (string | undefined)[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: { credentials?: string } = {}) => (seen.push(init.credentials), { ok: true, status: 200, json: async () => ({ signed_in: false, name: null }) }));
+    await open("/account", "", "account");
+    expect(seen[0]).toBe("same-origin");
+    expect(text()).toContain("Sign in to see your orders and invoices.");
+    expect((document.querySelector('#view a.button') as HTMLAnchorElement).getAttribute("href")).toBe("/_auth/sign-in?next=/account");
+  });
+
+  it("lists their orders and invoices, opens an order, and does not show subscriptions the store does not have", async () => {
+    serve({
+      "GET /me": { signed_in: true, name: "Asha Rao" },
+      "GET /orders": mine,
+      "GET /invoices": { invoices: [{ number: "SI-1", date: "2026-11-03", currency: "INR", grand_total: "522", outstanding: "100" }], next_cursor: null },
+      "GET /orders/SO-1": { order: { number: "SO-1", currency: "INR", status: "To Deliver", payment_status: "Paid", items: [{ title: "Logo Tee", qty: "1", price: "400", amount: "400" }], totals: totals({ rounded_total: "522" }) } },
+    });
+    await open("/account", "", "account");
+    await tick();
+    expect(text()).toContain("Asha Rao");
+    expect(text()).toContain("Order SO-1");
+    expect(text()).toContain("INR 522.00");
+    expect(text()).toContain("Invoice SI-1");
+    expect(text()).toContain("INR 100.00 to pay");
+    expect(document.getElementById("view")?.textContent).not.toContain("Subscriptions");
+    (document.querySelector("li.order button") as HTMLButtonElement).click();
+    await tick();
+    await tick();
+    expect(text()).toContain("Logo Tee");
+    expect(text()).toContain("Being prepared");
+  });
+
+  it("buys an order again into a new cart and says what could not be added", async () => {
+    serve({
+      "GET /me": { signed_in: true, name: "Asha Rao" },
+      "GET /orders": mine,
+      "GET /invoices": { invoices: [], next_cursor: null },
+      "POST /orders/SO-1/reorder": { token: "newtok", cart: {}, skipped: ["Old Mug"] },
+    });
+    await open("/account", "", "account");
+    await tick();
+    const again = [...document.querySelectorAll("li.order button")].find((b) => b.textContent === "Buy again") as HTMLButtonElement;
+    again.click();
+    await tick();
+    await tick();
+    expect(JSON.parse(localStorage.getItem("ferrum.cart:/api/site/t/commerce") ?? "null")).toBe("newtok");
+    expect(text()).toContain("Not added to the new cart: Old Mug");
   });
 });
