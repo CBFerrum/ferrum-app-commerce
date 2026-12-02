@@ -70,7 +70,11 @@ pub async fn check(hc: &mut HookCtx<'_>, store: &Store, cart: &Doc, params: &Val
     let verification = s(cart, "phone_verification").ok_or_else(|| Error::invalid("ask for a code first"))?;
     let code = params.get("code").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty() && c.len() <= 12);
     let code = code.ok_or_else(|| Error::field("code", "enter the digits you were sent"))?;
-    let answer = call(hc, Invocation::new(CHECK, json!({"id": verification, "params": {"code": code}}))).await?;
+    // A check counts an attempt (it changes the verification), so Telecom takes it only under a key: the caller's, so a
+    // retried request is the same attempt and not a second one.
+    let key = hc.ctx.effect_key.as_deref().ok_or_else(|| Error::invalid("checking a code needs an Idempotency-Key"))?;
+    let asked = Invocation::new(CHECK, json!({"id": verification, "params": {"code": code}})).key(format!("otp-check:{key}"));
+    let answer = call(hc, asked).await?;
     Ok(json!({"approved": answer["approved"].as_bool().unwrap_or(false), "state": answer["state"]}))
 }
 
