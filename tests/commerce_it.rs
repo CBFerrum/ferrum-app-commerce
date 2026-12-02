@@ -83,7 +83,14 @@ async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
         ferrum_domain::reports::add_source(source);
     }
     // Messages with a secret value (a gift card's code) are sealed by the vault while they wait; the mailer opens them.
-    Kernel::boot(db, catalog, hooks, KernelSettings::default(), Some(Arc::new(Captured))).await.expect("boot")
+    // Telecom's simulator connects only on a server that knows its own address (its status reports are posted to it); nothing
+    // listens there in these tests, so a report's delivery is left failing and nothing here waits for one.
+    let settings = if telecom {
+        KernelSettings { public_url: Some("http://127.0.0.1:9".into()), webhooks_allow_private: true, ..Default::default() }
+    } else {
+        KernelSettings::default()
+    };
+    Kernel::boot(db, catalog, hooks, settings, Some(Arc::new(Captured))).await.expect("boot")
 }
 
 /// What the server's mailer was handed, in order: (to, subject, html). Each fresh kernel starts it afresh.
