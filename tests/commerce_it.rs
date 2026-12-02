@@ -42,10 +42,19 @@ fn db_url() -> String {
 
 /// A kernel on the test database as the server boots one (the apps registered each as itself), the vault open or not.
 async fn kernel(db: Db) -> Arc<Kernel> {
+    kernel_with(db, false).await
+}
+
+/// The same, with the Telecom app and Commerce's Phone Check connector (`commerce_telecom`) when `telecom`.
+async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-    // The Phone Check connector needs Telecom, which these tests do not install (Bookings leaves its connector out alike).
-    packages.extend(ferrum_app_commerce::packages().expect("app packages").into_iter().filter(|p| p.name() != "commerce_telecom"));
+    // The Phone Check connector needs Telecom, which most of these tests do not install (Bookings leaves its connector out alike).
+    let connector = |n: &str| telecom || n != "commerce_telecom";
+    packages.extend(ferrum_app_commerce::packages().expect("app packages").into_iter().filter(|p| connector(p.name())));
+    if telecom {
+        packages.extend(ferrum_app_telecom::packages().expect("telecom packages"));
+    }
     packages.extend(ferrum_app_crm::packages().expect("crm packages"));
     packages.extend(ferrum_finance::packages().expect("finance packages"));
     packages.extend(ferrum_stock_ops::packages().expect("stock operations packages"));
@@ -59,10 +68,14 @@ async fn kernel(db: Db) -> Arc<Kernel> {
         ferrum_domain::reports::add_source(source);
     }
     // Commerce's own packages, as the server says an app owns them: its calls through `uses` are granted by them.
-    let commerce_packages: Vec<String> =
-        ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| n != "commerce_telecom").collect();
+    let commerce_packages: Vec<String> = ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| connector(n)).collect();
     hooks.app("commerce", &[], ferrum_app_commerce::register);
     hooks.own("commerce", &commerce_packages);
+    if telecom {
+        hooks.app("telecom", &[], ferrum_app_telecom::register);
+        let telecom_packages: Vec<String> = ferrum_app_telecom::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.own("telecom", &telecom_packages);
+    }
     ferrum_app_crm::register(&mut hooks);
     ferrum_finance::register(&mut hooks);
     ferrum_stock_ops::register(&mut hooks);
@@ -87,6 +100,10 @@ impl ferrum_kernel::Mailer for Captured {
 }
 
 async fn fresh_kernel() -> Arc<Kernel> {
+    fresh_kernel_with(false).await
+}
+
+async fn fresh_kernel_with(telecom: bool) -> Arc<Kernel> {
     let url = db_url();
     let db = Db::connect(DbConfig { url: url.clone(), max_connections: 12, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
@@ -99,7 +116,7 @@ async fn fresh_kernel() -> Arc<Kernel> {
     };
     ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
     SENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let k = kernel(db).await;
+    let k = kernel_with(db, telecom).await;
     ferrum_domain::maintenance(&k).await.expect("maintenance");
     k
 }
@@ -1146,7 +1163,11 @@ async fn shop_with(slug: &str, packages: &[&str]) -> Shop {
 
 /// A small shop in a workspace with these settings.
 async fn shop_in(slug: &str, packages: &[&str], settings: Value) -> Shop {
-    let k = fresh_kernel().await;
+    shop_on(fresh_kernel().await, slug, packages, settings).await
+}
+
+/// A small shop on this kernel.
+async fn shop_on(k: Arc<Kernel>, slug: &str, packages: &[&str], settings: Value) -> Shop {
     let tenant = k
         .create_tenant(NewTenant {
             slug: slug.into(),
@@ -4929,4 +4950,128 @@ async fn cash_on_delivery_without_telecom() {
     let done = t.checkout(None, &cart, "cod-plain-0001", json!({"payment_method": "Cash on Delivery", "accept_terms": true})).await.expect("placed");
     let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
     assert!(t.get("SalesOrder", so).await.get("commerce_phone_verification").is_none_or(Value::is_null));
+}
+
+#[test]
+fn cash_on_delivery_needs_an_approved_verification_end_to_end() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(cash_on_delivery_with_telecom()).await.unwrap() });
+}
+
+/// Every job due, and those waiting for their moment too (one scenario at a time runs in this database).
+async fn run_all_jobs(k: &Kernel) {
+    for _ in 0..10 {
+        let mut tx = k.db.system_tx().await.expect("tx");
+        sqlx::query("update job set run_at = now() where status = 'queued' and run_at > now()").execute(&mut *tx).await.expect("jobs due");
+        tx.commit().await.expect("commit");
+        let mut ran = 0;
+        while let Ok(n) = k.run_jobs_once(4).await {
+            if n == 0 {
+                break;
+            }
+            ran += n;
+        }
+        if ran == 0 {
+            return;
+        }
+    }
+}
+
+/// `ctx` as a person at a screen (the platform's test kit's `at_screen`).
+async fn at_screen(k: &Kernel, ctx: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Cookie });
+    k.request_ctx_as(ctx.tenant, ctx.user, None, ctx.request_id.clone(), &entry, true).await.expect("at a screen")
+}
+
+/// The code Telecom's simulator sent for a verification, read as its sandbox console shows the text that went out.
+async fn code_sent(t: &T, verification: &str) -> String {
+    run_all_jobs(&t.k).await;
+    let v = t.get("TelecomVerification", verification.parse().unwrap()).await;
+    let role = "Telecom Manager".to_string();
+    let email = format!("mgr-{}@shop.test", Uuid::now_v7().simple());
+    let user = t.k.create_user(&t.ctx, &email, "Telecom Manager", None, &[role], false).await.expect("a manager");
+    let mgr = t.k.load_ctx(t.ctx.tenant, user, None, "it".into()).await.expect("ctx");
+    let mgr = at_screen(&t.k, &mgr).await;
+    let site = t.k.hooks.site("telecom").cloned().expect("telecom's site");
+    let req = SiteRequest {
+        tenant: t.ctx.tenant,
+        user: Some(mgr),
+        method: "GET".into(),
+        path: format!("/sim/messages/{}/as-sent", v["last_message"].as_str().expect("a message")),
+        query: Map::new(),
+        headers: Map::new(),
+        body: vec![],
+        client_ip: "10.1.2.3".into(),
+    };
+    let r = site.handle(&t.k, req).await.expect("the text as sent");
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    body["text"].as_str().expect("its text").chars().filter(char::is_ascii_digit).collect()
+}
+
+/// COM-OTP, `cash_on_delivery_needs_an_approved_verification`: with Telecom and the Phone Check connector installed and
+/// the store asking, cash on delivery is refused until the code sent to the cart's phone is approved; a wrong code does
+/// not approve; a number changed after the check is refused; the order records the verification; one check places one
+/// order (the cart reopened behind the store's back is refused a second order on the same check).
+async fn cash_on_delivery_with_telecom() {
+    ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
+    let k = fresh_kernel_with(true).await;
+    let Shop { t, tenant, .. } =
+        shop_on(k, "cod-telecom", &["commerce", "telecom", "commerce_telecom"], json!({"fiscal_year_start_month": 4, "timezone": "UTC"})).await;
+    // The simulator, open on this installation, connected as the text channel by Telecom's upkeep (or by its administrator).
+    ferrum_app_telecom::maintenance(&t.k, tenant).await.expect("telecom's upkeep");
+    run_all_jobs(&t.k).await;
+    let account = t.find_one("TelecomAccount", json!({})).await;
+    if account["default_text_sender"].is_null() {
+        let admin = at_screen(&t.k, &t.ctx).await;
+        t.k.run_action(&admin, "TelecomAccount", uid(&account), "connect_channels", json!({"kinds": "text"})).await.expect("connect");
+        run_all_jobs(&t.k).await;
+    }
+    let settings = t.find_one("StoreSettings", json!({})).await;
+    t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"cotp_check_phone": true})), None).await.expect("the store asks");
+    assert_eq!(t.get_pub("/store").await["phone_check"], json!(true));
+
+    let phone = "+447700900300";
+    let cod = json!({"payment_method": "Cash on Delivery", "accept_terms": true});
+    let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+    let mut d = details("cod@example.com", "Asha Rao", "IN");
+    d["phone"] = json!(phone);
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(d.clone())).await;
+    let unchecked = t.checkout(None, &cart, "cod-tel-0001", cod.clone()).await;
+    assert!(field_error(&unchecked, "phone_verification").contains("check your phone"), "{unchecked:?}");
+
+    let asked = t.cart_ok(&cart, "POST", "/cart/phone-check", Some(json!({}))).await;
+    let vid = asked["verification"].as_str().expect("a verification").to_string();
+    let code = code_sent(&t, &vid).await;
+    assert!(code.len() >= 4, "a code was sent: {code}");
+    let wrong: String = code.chars().map(|c| if c == '9' { '0' } else { char::from(c as u8 + 1) }).collect();
+    let no = t.cart_ok(&cart, "POST", "/cart/phone-check/code", Some(json!({"code": wrong}))).await;
+    assert_eq!(no["approved"], json!(false), "{no}");
+    let pending = t.checkout(None, &cart, "cod-tel-0002", cod.clone()).await;
+    assert!(field_error(&pending, "phone_verification").contains("not been approved"), "{pending:?}");
+    let yes = t.cart_ok(&cart, "POST", "/cart/phone-check/code", Some(json!({"code": code}))).await;
+    assert_eq!(yes["approved"], json!(true), "{yes}");
+
+    // The number changed after the check: refused until it is the number checked.
+    let mut other = d.clone();
+    other["phone"] = json!("+447700900301");
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(other)).await;
+    let changed = t.checkout(None, &cart, "cod-tel-0003", cod.clone()).await;
+    assert!(field_error(&changed, "phone_verification").contains("phone checked"), "{changed:?}");
+    t.cart_ok(&cart, "PUT", "/cart/details", Some(d)).await;
+
+    let done = t.checkout(None, &cart, "cod-tel-0004", cod.clone()).await.expect("placed once approved");
+    let so = t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await;
+    assert_eq!(so["commerce_phone_verification"], json!(vid), "the order records the check that approved it");
+
+    // One check, one order: the same cart opened again behind the store's back is refused a second order on that check.
+    let hash = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(cart.as_bytes()))
+    };
+    t.sql(&format!("update e_shopping_cart set status = 'Open' where token_hash = '{hash}'")).await;
+    let again = t.checkout(None, &cart, "cod-tel-0005", cod).await;
+    assert!(field_error(&again, "phone_verification").contains("already placed an order"), "{again:?}");
+    assert_eq!(t.count("SalesOrder", json!({"commerce_phone_verification": vid})).await, 1, "one order on one check");
 }
