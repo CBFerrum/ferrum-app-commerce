@@ -343,7 +343,7 @@ Compared with Shopify, BigCommerce, WooCommerce, Adobe Commerce (Magento) and, a
 Notes. 🟡 for a leader means an app or extension, a higher plan, or only part of the feature. Adobe Commerce 🟡 for open source means its Open Source edition is free but the commercial edition is not; Odoo 🟡 means the Community edition is open source and Enterprise is not.
 
 1. Promotions can bundle (buy and get, bundle prices) and ERP's Stock Operations add-on has product bundles (a non-stock item whose delivery moves its components), but Commerce does not read them: a bundle sells without a check of its components' stock.
-2. The signed-in API has a customer's orders, invoices, reorder and subscriptions; no storefront page signs in yet. Order tracking works by link.
+2. A customer signed in on the store's address has an account page with their orders, invoices, order details and buy again, and their own prices in the cart; saved addresses are not shown there yet. Order tracking also works by link.
 3. The cart carries the delivery country and region and ERP's country rules read them; no automatic tax-rate service, and no tax IDs or exemptions at checkout.
 4. Reviews are written on the product page (or through the API), moderated, marked as a verified purchase and shown there. Not built: photos, helpful votes, the store's replies and mails asking for a review.
 5. Ferrum's Website app serves pages and a blog on its own host; the store's own host serves only the shop.
@@ -408,8 +408,7 @@ Notes. 🟡 for a leader means an app or extension, a higher plan, or only part 
 **Storefront**
 - [ ] Brand settings: logo, colours, fonts, header, footer and an announcement bar.
 - [ ] A designed home page with banners and featured collections, and navigation menus.
-- [ ] Customer account pages: sign in, order history, saved addresses, reorder, subscriptions.
-- [ ] Product attributes and filters on listings.
+- [ ] Customer account pages: saved addresses (sign in, order history, invoices and buy again are done).
 - [ ] Content pages and a blog on the store's host.
 - [ ] Redirects when a slug changes.
 - [ ] Analytics tags and a cookie-consent banner.
