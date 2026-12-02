@@ -111,7 +111,9 @@ pub async fn approved(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart: &
     }
     // One check places one order: held to the end of this transaction, so two checkouts at once cannot both have it.
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(format!("commerce:otp:{}:{vid}", ctx.tenant)).execute(&mut **tx).await?;
-    let used: bool = sqlx::query_scalar("select exists(select 1 from e_sales_order where tenant_id = $1 and commerce_phone_verification = $2)")
+    // The field is an overlay kept in `ext`. ponytail: a scan of the workspace's orders per cash-on-delivery checkout; an
+    // expression index on it if a store's order count makes that slow.
+    let used: bool = sqlx::query_scalar("select exists(select 1 from e_sales_order where tenant_id = $1 and ext->>'commerce_phone_verification' = $2)")
         .bind(ctx.tenant)
         .bind(vid.to_string())
         .fetch_one(&mut **tx)
