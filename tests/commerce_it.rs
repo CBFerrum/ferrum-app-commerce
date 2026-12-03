@@ -328,8 +328,16 @@ impl T {
         self.cart(token, method, path, body).await.unwrap_or_else(|e| panic!("{method} {path}: {e:?}"))
     }
     async fn new_cart(&self, user: Option<&Ctx>, items: Value) -> (String, Value) {
-        let v = self.ok(user, "POST", "/cart", &[], Some(json!({"items": items}))).await;
+        let guard = self.solved().await;
+        let v = self.ok(user, "POST", "/cart", &[], Some(json!({"items": items, "guard": guard, "website": ""}))).await;
         (v["token"].as_str().unwrap().to_string(), v["cart"].clone())
+    }
+    /// The storefront's cart challenge, solved as the page's script does (the platform's proof of work).
+    async fn solved(&self) -> Value {
+        let c = self.get_pub("/cart/challenge").await;
+        let (token, bits) = (c["token"].as_str().unwrap().to_string(), c["bits"].as_u64().unwrap() as u32);
+        let nonce = (0u64..).find(|n| ferrum_kernel::guard::work_done(&token, &n.to_string(), bits)).unwrap();
+        json!({"token": token, "nonce": nonce.to_string()})
     }
     async fn checkout(&self, user: Option<&Ctx>, token: &str, key: &str, body: Value) -> Res {
         self.call(user, "POST", "/checkout", &[("x-cart-token", token), ("idempotency-key", key)], Some(body)).await
@@ -5526,4 +5534,86 @@ fn the_desk_previews_are_no_debt() {
         assert!(arm.contains(".dry_run()"), "{route} runs its operation as a dry run");
     }
     assert!(!site.contains("edit::preview") && !site.contains("refund::plan("), "the previews' own code is gone");
+}
+
+// ───────────────────────────── COM-T6: wrong coupon codes counted; a guard before the first cart ─────────────────────────────
+
+/// A storefront request from `ip` (the test's `call` always comes from one address).
+async fn from_ip(t: &T, ip: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Value) -> Res {
+    let req = SiteRequest {
+        tenant: t.ctx.tenant,
+        user: None,
+        method: method.into(),
+        path: path.into(),
+        query: Map::new(),
+        headers: headers.iter().map(|(k, v)| (k.to_string(), json!(v))).collect(),
+        body: body.to_string().into_bytes(),
+        client_ip: ip.into(),
+    };
+    let resp = t.site.handle(&t.k, req).await?;
+    Ok(serde_json::from_slice(&resp.body).expect("json body"))
+}
+
+#[test]
+fn wrong_coupon_codes_are_counted_on_both_paths() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("t6-coupons").await;
+        let (a, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+        for n in 0..20 {
+            let r = from_ip(&t, "198.51.100.7", "PUT", "/cart/coupon", &[("x-cart-token", a.as_str())], json!({"code": format!("NOPE{n}")})).await;
+            assert!(!matches!(r, Err(Error::TooManyRequests(_))), "the {n}th wrong code answers with the coupon's words: {r:?}");
+        }
+        let r = from_ip(&t, "198.51.100.7", "PUT", "/cart/coupon", &[("x-cart-token", a.as_str())], json!({"code": "NOPE21"})).await;
+        assert!(matches!(r, Err(Error::TooManyRequests(ref m)) if m == "too many wrong codes: try again in an hour"), "{r:?}");
+        let right = from_ip(&t, "198.51.100.7", "PUT", "/cart/coupon", &[("x-cart-token", a.as_str())], json!({"code": "MUG10"})).await;
+        assert!(matches!(right, Err(Error::TooManyRequests(_))), "counted out: refused before the code is looked up: {right:?}");
+        let (b, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+        let other = from_ip(&t, "203.0.113.99", "PUT", "/cart/coupon", &[("x-cart-token", b.as_str())], json!({"code": "NOPE"})).await;
+        assert!(!matches!(other, Err(Error::TooManyRequests(_))), "another network is not counted out: {other:?}");
+        // Through the gate (staff, agents): per cart.
+        let staff = t.find_one("ShoppingCart", json!({"token_hash": { use sha2::Digest; hex::encode(sha2::Sha256::digest(b.as_bytes())) }})).await;
+        let op = |code: String, n: usize| {
+            let (t, id) = (&t, uid(&staff));
+            async move {
+                t.k.invoke(
+                    &t.ctx,
+                    ferrum_kernel::capability::Invocation::new("commerce.shopping_cart.apply_code", json!({"id": id, "params": {"code": code}}))
+                        .key(format!("t6-{n}")),
+                )
+                .await
+            }
+        };
+        for n in 1..20 {
+            assert!(!matches!(op(format!("BAD{n}"), n).await, Err(Error::TooManyRequests(_))));
+        }
+        assert!(matches!(op("BAD21".into(), 21).await, Err(Error::TooManyRequests(_))), "the cart's 21st guess is refused");
+    });
+}
+
+#[test]
+fn the_storefronts_first_cart_needs_a_solved_challenge() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("t6-guard").await;
+        let none = t.call(None, "POST", "/cart", &[], Some(json!({"items": [{"item": "blue-mug", "qty": 1}]}))).await;
+        assert!(field_error(&none, "guard").contains("challenge"), "{none:?}");
+        let guard = t.solved().await;
+        let made = t.ok(None, "POST", "/cart", &[], Some(json!({"items": [{"item": "blue-mug", "qty": 1}], "guard": guard.clone(), "website": ""}))).await;
+        let token = made["token"].as_str().expect("a cart").to_string();
+        let spent = t.call(None, "POST", "/cart", &[], Some(json!({"items": [], "guard": guard, "website": ""}))).await;
+        assert!(spent.is_err(), "a token is used once: {spent:?}");
+        let before = t.count("ShoppingCart", json!({})).await;
+        let spam = t
+            .ok(
+                None,
+                "POST",
+                "/cart",
+                &[],
+                Some(json!({"items": [{"item": "blue-mug", "qty": 1}], "guard": t.solved().await, "website": "http://spam.example"})),
+            )
+            .await;
+        assert!(spam["token"].is_null(), "answered as if made: {spam}");
+        assert_eq!(t.count("ShoppingCart", json!({})).await, before, "and nothing was made");
+        let more = t.cart(&token, "POST", "/cart/items", Some(json!({"item": "logo-tee"}))).await;
+        assert!(more.is_ok(), "a cart that exists needs no guard: {more:?}");
+    });
 }

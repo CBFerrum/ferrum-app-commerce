@@ -177,9 +177,29 @@ async function addToCart(item, qty) {
     }
     saved.set(CART, null);
   }
-  const made = await call("POST", "/cart", { items: [{ item, qty: String(qty) }] });
-  saved.set(CART, made.token);
+  // A visitor's first cart: the platform's proof of work solved first (`/_shell/v1/guard.js`), and the add form's
+  // honeypot (`website`, hidden from people) sent as it is.
+  const guard = await solveGuard();
+  const website = document.querySelector('input[name="website"]')?.value ?? "";
+  const made = await call("POST", "/cart", { items: [{ item, qty: String(qty) }], guard, website });
+  if (made.token) saved.set(CART, made.token);
   return made.cart;
+}
+
+/** The cart's challenge, solved: `{token, nonce}`. A signed-in shopper's cart needs none, but sending it does no harm. */
+async function solveGuard() {
+  const challenge = await call("GET", "/cart/challenge");
+  if (!window.ferrumGuard) {
+    await new Promise((ok, fail) => {
+      const tag = document.createElement("script");
+      tag.src = "/_shell/v1/guard.js";
+      tag.onload = ok;
+      tag.onerror = fail;
+      document.head.append(tag);
+    });
+  }
+  const nonce = await window.ferrumGuard.solve(challenge.token, challenge.bits);
+  return { token: challenge.token, nonce: String(nonce) };
 }
 
 function showCount(cart) {

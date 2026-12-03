@@ -650,7 +650,16 @@ pub async fn set_details(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart
 
 /// A code the shopper gives: the store's own coupon (one per cart, as before) or one of ERP's
 /// promotion codes (several), priced by the same promotions as any sales order.
+/// What a caller counted out of coupon guesses is told.
+pub(crate) const TOO_MANY_CODES: &str = "too many wrong codes: try again in an hour";
+
 pub async fn apply_coupon(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart: &Doc, code: &str) -> Result<Doc> {
+    // Guesses are counted per cart on every path (staff, agents, custom frontends; the storefront also per network),
+    // asked first so a counted-out caller is refused before the code is looked up.
+    // ponytail: every attempt counts (Kernel::rate_limit has no peek), 20 an hour; one key with the network once the
+    // platform's Trace::network() exists.
+    let cart_key = format!("commerce:coupon:{}:cart:{}", ctx.tenant, s(cart, "id").unwrap_or_default());
+    k.rate_limit(&cart_key, std::time::Duration::from_secs(3600), 20, TOO_MANY_CODES).await?;
     let code = coupon::normalize_code(code);
     let unknown = || Error::field("coupon_code", "this coupon code is not valid");
     if !coupon::valid_code(&code) {

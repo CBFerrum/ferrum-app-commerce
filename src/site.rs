@@ -148,6 +148,13 @@ async fn cart_op(k: &Kernel, r: &Req<'_>, act: Option<(&str, Value)>) -> Result<
         let cart = match &act {
             None => cart::locate(k, &r.ctx, &mut tx, token).await?,
             Some((name, params)) => {
+                // Wrong coupon codes are counted per network on the storefront (per cart everywhere, in the operation);
+                // asked first, so a counted-out caller learns nothing more.
+                if *name == "apply_code" {
+                    let network = ferrum_kernel::guard::network(&r.raw.client_ip);
+                    let window = std::time::Duration::from_secs(3600);
+                    k.rate_limit(&format!("commerce:coupon:{}:{network}", r.ctx.tenant), window, 20, cart::TOO_MANY_CODES).await?;
+                }
                 let cid = cart_id(&mut tx, r.ctx.tenant, token).await?;
                 identify(k, r, &mut tx, cid, &key).await?;
                 invoke(k, r, &mut tx, &format!("{CART}.{name}"), json!({"id": cid, "params": params}), format!("{cid}:{key}")).await?;
@@ -186,8 +193,29 @@ async fn new_cart(k: &Kernel, r: &Req<'_>, tx: &mut Tx, key: &str) -> Result<(Uu
     Ok((cid, cart_token))
 }
 
-async fn create_cart(k: &Kernel, r: &Req<'_>) -> Result<Value> {
+/// The guard's scope for a storefront cart.
+const CART_GUARD: &str = "commerce.cart";
+
+/// A storefront visitor's first cart needs a solved challenge (`GET /cart/challenge`, the platform's proof of work) and
+/// an empty honeypot (`website`); a signed-in customer needs none. `false` when the honeypot says spam: nothing is made.
+async fn guarded(k: &Kernel, r: &Req<'_>, body: &Map<String, Value>) -> Result<bool> {
+    if r.user.is_some() {
+        return Ok(true);
+    }
+    let guard = body.get("guard").and_then(Value::as_object).ok_or_else(|| Error::field("guard", "solve the page's challenge first"))?;
+    let token = guard.get("token").and_then(Value::as_str).ok_or_else(|| Error::field("guard", "solve the page's challenge first"))?;
+    let nonce = guard.get("nonce").and_then(Value::as_str).ok_or_else(|| Error::field("guard", "solve the page's challenge first"))?;
+    let submission =
+        ferrum_kernel::guard::Submission { token, nonce, honeypot: body.get("website").and_then(Value::as_str), client_ip: &r.raw.client_ip, address: None };
+    Ok(k.guard_check(r.ctx.tenant, CART_GUARD, &submission).await? == ferrum_kernel::guard::Verdict::Pass)
+}
+
+async fn create_cart(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
     let body = r.body()?;
+    if !guarded(k, r, &body).await? {
+        // Spam: answered as if a cart were made, and nothing is.
+        return Ok((200, json!({"token": Value::Null, "cart": {"lines": [], "item_count": "0"}})));
+    }
     let lines: Vec<(String, Decimal)> = match body.get("items") {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(a)) if a.len() <= 100 => a
@@ -211,7 +239,7 @@ async fn create_cart(k: &Kernel, r: &Req<'_>) -> Result<Value> {
         let cart = k.get_tx(&r.ctx, &mut tx, "ShoppingCart", cid, false).await?;
         let view = cart::view(k, &r.ctx, &mut tx, &store, &cart).await?;
         tx.commit().await?;
-        Ok(json!({"token": cart_token, "cart": view}))
+        Ok((201, json!({"token": cart_token, "cart": view})))
     })
     .await
 }
@@ -379,7 +407,12 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
             item_act(k, r, slug, "stock_alert", json!({"email": email})).await?;
             Ok((201, json!({"status": "Waiting"})))
         }
-        ("POST", ["cart"]) => Ok((201, create_cart(k, r).await?)),
+        ("POST", ["cart"]) => create_cart(k, r).await,
+        // The storefront's first cart needs this challenge solved (never cached: each is single-use).
+        ("GET", ["cart", "challenge"]) => {
+            let c = k.guard_challenge(r.ctx.tenant, CART_GUARD).await?;
+            ok(json!({"token": c.token, "bits": c.bits}))
+        }
         ("GET", ["cart"]) => ok(cart_op(k, r, None).await?),
         ("POST", ["cart", "items"]) => {
             let body = r.body()?;

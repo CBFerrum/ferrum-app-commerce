@@ -584,7 +584,7 @@ async fn product(k: &Kernel, ctx: &Ctx, tx: &mut Tx, site: &Shop<'_>, slug: &str
     let for_sale = if selected.is_some() { shown["purchasable"].as_bool() == Some(true) } else { p["purchasable"].as_bool() == Some(true) };
     let buy = if for_sale && (in_stock || !site.store.enforce_stock) {
         format!(
-            r#"<form class="add" action="/cart" method="get" data-item="{s}"><input type="hidden" name="add" value="{s}"><label>Quantity <input name="qty" type="number" min="{min}" max="{max}" step="{step}" value="1" inputmode="{mode}"></label><button class="button" type="submit">Add to cart</button><p class="added" role="status"></p></form>"#,
+            r#"<form class="add" action="/cart" method="get" data-item="{s}"><input type="hidden" name="add" value="{s}"><input name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px"><label>Quantity <input name="qty" type="number" min="{min}" max="{max}" step="{step}" value="1" inputmode="{mode}"></label><button class="button" type="submit">Add to cart</button><p class="added" role="status"></p></form>"#,
             s = esc(buy_slug),
             min = if whole { "1" } else { "0.001" },
             max = esc(max),
