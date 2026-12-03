@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.1
+
+The app now says what an agent's calls are (AG-4). Money moves on the order's ship, invoice, change and cancel, on marking a payment paid and on refunds, and these are declared with their amount and currency; a payment request is marked as leaving the installation when submitted; a stock alert now waits in Waiting, is Sending while its mail is queued and ends Sent or Withdrawn (two states added to its list, no migration); approving a refund, declining or settling a refund or exception, approving or declining a return, moderating a review and the store's settings stay a person's decision; marking a payment failed and cancelling an order are destructive. Package `commerce` 0.6.3. No code or database change.
+
 ## 0.20.0
 
 Needs Ferrum with customer accounts on site hosts (pull request 336) and ERP 0.34.0 or later (its customer operations).
