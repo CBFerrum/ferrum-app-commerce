@@ -2,7 +2,7 @@ id: commerce
 name: Commerce
 version: 0.20.1
 publisher: cbferrum
-summary: "Online store: catalog with variants, carts, coupons, shipping, guest and portal checkout, a web-order desk, refunds and returns, order tracking, payment requests for gateway plugins"
+summary: "Online store: catalog with variants, carts, coupons, shipping, guest and portal checkout, a web-order desk, refunds and returns, order tracking, payments through the Payments app"
 description: README.md
 categories: [commerce, sales]
 license: AGPL-3.0-only
@@ -11,7 +11,7 @@ support: https://github.com/CBFerrum/ferrum-app-commerce/issues
 runtime: native
 platform: ">=0.4.0, <0.5"
 # Records of ERP (items, customers, accounts, stock): installing it installs ERP.
-requires: {erp: ">=0.34.0"}
+requires: {erp: ">=0.34.0", payments: ">=0.3.1"}
 packages: [commerce]
 uninstall: ask
 ui:
@@ -41,8 +41,9 @@ contributes:
       title: "Commerce"
       instructions: >-
         A web order is an ERP Sales Order placed from a ShoppingCart (Open, Abandoned, Ordered, Expired), in the
-        store's currency. Its payment is a PaymentRequest (Initiated, Paid, Failed, Cancelled, Expired); a payment the
-        gateway took but could not book is a PaymentException to resolve. Refunds are OrderRefund: Requested,
+        store's currency. Its payments are the Payments app's (a PaymentIntent naming the order); the order's web
+        payment status follows them (Pending, Authorized, Paid, Failed, Expired, Cancelled, Partly Refunded, Refunded).
+        Unwanted money is returned by Payments. Refunds are OrderRefund: Requested,
         Approved, Refunded, Refund Failed or Declined. A WebsiteItem is what the store shows of an ERP item; an
         ItemReview waits as Pending until it is approved.
       suggestions:

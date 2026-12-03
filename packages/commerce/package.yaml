@@ -2,11 +2,21 @@ package: commerce
 version: 0.6.3
 label: Commerce
 description: Online store on the same items, prices, stock and books - catalog with categories and reviews, carts, guest and customer checkout into sales orders, payment requests for gateway plugins, shipping rules and coupon codes.
-depends: [core, selling, inventory, accounting]
+depends: [core, selling, inventory, accounting, payments]
 # ERP's customer operations the store calls through the platform's gate (src/erp.rs), at the versions it was built for.
 uses:
   - {capability: selling.company.customers_of, version: "^0.2"}
   - {capability: selling.company.customer_for, version: "^0.2"}
+  # Payments' operations: a web order's payments, their capture, void and refunds (src/payments.rs, src/refund.rs).
+  - {capability: payments.payment_intent.create, version: "^0.1"}
+  - {capability: payments.payment_intent.read, version: "^0.1"}
+  - {capability: payments.payment_intent.list, version: "^0.1"}
+  - {capability: payments.payment_intent.capture, version: "^0.1"}
+  - {capability: payments.payment_intent.void, version: "^0.1"}
+  - {capability: payments.payment_intent.refund, version: "^0.1"}
+  - {capability: payments.payment_refund.read, version: "^0.1"}
+  - {capability: payments.payment_account.read, version: "^0.1"}
+  - {capability: payments.payment_account.list, version: "^0.1"}
 field_prefix: commerce_
 
 overlays:
@@ -17,7 +27,7 @@ overlays:
     ops:
       - {op: add_field, after: po_no, field: {name: commerce_web_order, type: check, label: Web Order, read_only: true, in_filter: true}}
       - {op: add_field, after: commerce_web_order, field: {name: commerce_payment_status, type: select, label: Web Payment, read_only: true, in_filter: true,
-          options: [Pending, Paid, Failed, Expired, Cancelled, Not Required, Partly Refunded, Refunded]}}
+          options: [Not Required, Pending, Authorized, Paid, Failed, Expired, Cancelled, Partly Refunded, Refunded]}}
       - {op: add_field, after: commerce_payment_status, field: {name: commerce_fulfilment_status, type: select, label: Fulfilment, read_only: true, in_filter: true,
           options: [Unfulfilled, Partly Fulfilled, Fulfilled], description: "Follows the order's deliveries: shipped in parts, or all of it"}}
       - {op: add_field, after: commerce_payment_status, field: {name: commerce_payment_method, type: data, label: Web Payment Method, read_only: true, max_length: 40, in_filter: true}}
@@ -35,6 +45,8 @@ overlays:
       - {op: add_field, field: {name: commerce_after_sales_terms, type: text, label: Terms Shown to the Shopper, read_only: true, description: "What the shopper's cancel and return page says of the store's terms, as Store Settings word them when the link was made"}}
       - {op: add_field, field: {name: commerce_mails_resent, type: int, label: Mails Sent Again, read_only: true, no_copy: true, description: "How many times the desk sent the shopper a mail again"}}
       - {op: add_field, field: {name: commerce_phone_verification, type: data, label: Phone Check, read_only: true, hidden: true, no_copy: true, max_length: 36, description: "The Telecom verification that approved this cash-on-delivery order's phone: one check places one order"}}
+      - {op: add_field, field: {name: commerce_card_entry, type: link, to: PaymentEntry, label: Gift Card Receipt, read_only: true}}
+      - {op: add_field, field: {name: commerce_balance_due, type: currency, read_only: true, label: Balance to Ask, description: "What an edit left the order owing, asked once its earlier payment has ended"}}
       - {op: add_field, field: {name: commerce_cards_sent, type: check, label: Gift Cards Sent, read_only: true, description: "The codes of the gift cards this order bought went to the shopper, once"}}
       # The store's people ship and invoice web orders from the desk without holding the Sales roles:
       # these actions do exactly that, for web orders only (src/ship.rs checks who may).
@@ -99,29 +111,13 @@ overlays:
     ops:
       - {op: add_field, field: {name: commerce_out_notified, type: check, label: Out for Delivery Told, read_only: true, no_copy: true, hidden: true}}
       - {op: add_field, field: {name: commerce_delivered_notified, type: check, label: Delivered Told, read_only: true, no_copy: true, hidden: true}}
-  # For other apps (Bookings' deposits, LMS's courses), through the platform's gate: not a button. A person or agent
-  # reaching it through the API needs what a clerk who invoices needs (src/payment.rs, `request_payment`).
-  - entity: SalesInvoice
-    ops:
-      - {op: add_action, action: {name: request_payment, label: Request a Payment, docstatus: [1], permission: write, hidden: true, condition: "doc.outstanding_amount > 0.0",
-          params: [{name: gateway, label: Payment Method, required: true, description: "One of the store's payment methods (Store Settings), by its gateway's name"},
-                   {name: amount, label: Amount, description: "The part to ask for, as a decimal string in the invoice's currency; what is owed and not yet asked for when empty"},
-                   {name: payer_email, label: Payer Email, description: "Where the gateway writes to the payer"}],
-          contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action,
-            returns: {type: object, properties: {payment_request: {type: string, format: uuid}, amount: {type: string}, currency: {type: string, description: "The invoice's currency, its ISO code"},
-                                                 payment_url: {type: [string, "null"], description: "Empty here: the gateway writes it after the commit"}, expires_at: {type: [string, "null"]}}},
-            completion: "A submitted payment request for the invoice, or the part asked, committed with this receipt; the gateway collects after the commit"}}}
-  - entity: PaymentEntry
-    ops:
-      - {op: add_field, field: {name: commerce_sales_order, type: link, to: SalesOrder, label: Web Order, read_only: true, in_filter: true}}
-      - {op: add_field, field: {name: commerce_payment_request, type: link, to: PaymentRequest, label: Payment Request, read_only: true}}
 
 modules:
   - name: commerce
     label: Commerce
     icon: shopping-bag
     order: 42
-    items: [StoreSettings, WebsiteItem, ItemCategory, ItemReview, ShoppingCart, PaymentRequest, PaymentException, OrderRefund, ReturnRequest, StockAlert, ReturnReason, StorefrontWords, ShippingRule, CouponCode, SalesOrder,
+    items: [StoreSettings, WebsiteItem, ItemCategory, ItemReview, ShoppingCart, OrderRefund, ReturnRequest, StockAlert, ReturnReason, StorefrontWords, ShippingRule, CouponCode, SalesOrder,
             report:web_sales, report:top_products, report:abandoned_carts, report:conversion_funnel, report:coupon_usage]
 
 # What a personal-data request exports and erases for a shopper (their email): their carts'
@@ -131,7 +127,6 @@ personal_data:
   - {entity: ItemReview, match: reviewer_email, erase: [reviewer_name, reviewer_email]}
   - {entity: ReturnRequest, match: email, erase: [email, shopper_note]}
   - {entity: StockAlert, match: email, erase: [email]}
-  - {entity: PaymentRequest, match: payer_email, retain: "Payment records"}
 roles:
   - name: Website Manager
     description: Runs the online store - settings, catalog, categories, review moderation, shipping, coupons and payment requests.
@@ -146,8 +141,6 @@ roles:
       - {entity: Promotion, read: true, write: true, create: true}
       - {entity: PromotionCode, read: true, write: true, create: true, export: true, import: true}
       - {entity: ShoppingCart, read: true, write: true, create: true, export: true}
-      - {entity: PaymentRequest, read: true, write: true, cancel: true, export: true}
-      - {entity: PaymentException, read: true, write: true, export: true}
       - {entity: OrderRefund, read: true, write: true, create: true, export: true}
       - {entity: ReturnRequest, read: true, write: true, export: true}
       - {entity: StockAlert, read: true, export: true}
@@ -171,8 +164,6 @@ roles:
   - name: Sales User
     permissions:
       - {entity: ShoppingCart, read: true}
-      - {entity: PaymentRequest, read: true}
-      - {entity: PaymentException, read: true}
       - {entity: OrderRefund, read: true, create: true}
       - {entity: ReturnRequest, read: true}
       - {entity: ReturnReason, read: true}
@@ -184,7 +175,6 @@ roles:
   - name: Sales Manager
     permissions:
       - {entity: ShoppingCart, read: true, export: true}
-      - {entity: PaymentRequest, read: true, write: true, cancel: true, export: true}
       - {entity: OrderRefund, read: true, write: true, create: true, export: true}
       - {entity: ReturnRequest, read: true, write: true, export: true}
       - {entity: ReturnReason, read: true}
@@ -195,13 +185,11 @@ roles:
       - {entity: StoreSettings, read: true}
   - name: Accounts Manager
     permissions:
-      - {entity: PaymentRequest, read: true, write: true, cancel: true, export: true}
       - {entity: OrderRefund, read: true, write: true, export: true}
       - {entity: ReturnReason, read: true}
       - {entity: StoreSettings, read: true}
   - name: Accounts User
     permissions:
-      - {entity: PaymentRequest, read: true, write: true}
       - {entity: OrderRefund, read: true}
 
 messages:

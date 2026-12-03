@@ -8,8 +8,9 @@
 //! those orders.
 
 use crate::erp::customers_of;
+use crate::payments::{self, Pay};
 use crate::store::{Store, valid_gateway};
-use crate::{payment, token};
+use crate::token;
 use ferrum_domain::util::{b, currency, d, find, get, id, rows, s};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, Filter, Kernel, ListQuery, Op, Result, Tx};
@@ -18,22 +19,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub fn request_view(pr: &Doc, store: &Store) -> Value {
-    let gateway = s(pr, "gateway").unwrap_or_default();
-    let method = store.method(gateway);
-    let open = s(pr, "status") == Some("Initiated");
-    json!({
-        "id": s(pr, "id"),
-        "status": s(pr, "status"),
-        "amount": d(pr, "amount").normalize().to_string(),
-        "currency": s(pr, "currency_code"),
-        "gateway": gateway,
-        "label": method.map(|m| m.label.clone()).unwrap_or_else(|| gateway.to_string()),
-        "instructions": method.and_then(|m| m.instructions.clone()),
-        "payment_url": if open { s(pr, "payment_url") } else { None },
-        "expires_at": s(pr, "expires_at"),
-        "paid_at": s(pr, "paid_at"),
-    })
+/// A payment as the shopper and the desk see it (`payments::view`): its method found by the account it was asked on.
+pub fn payment_view(p: &Pay, store: &Store) -> Value {
+    let method = store.payment_methods.iter().find(|m| m.pay_account.is_some() && m.pay_account == p.account);
+    payments::view(p, method)
 }
 
 /// An order for its customer: lines (shipping apart), totals, addresses, payments.
@@ -86,7 +75,7 @@ pub async fn order_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &
         Some(c) => currency(k, ctx, tx, c).await?.0,
         None => store.currency_code.clone(),
     };
-    let requests = find(k, ctx, tx, "PaymentRequest", vec![Filter::eq("sales_order", so_id.to_string())], Some("created_at desc"), 20).await?;
+    let pays = payments::of_order(k, ctx, tx, so_id).await?;
     let notes = find(
         k,
         ctx,
@@ -144,7 +133,7 @@ pub async fn order_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &
         "shipping": {"method": shipping_label, "amount": m(shipping_amount)},
         "totals": {"subtotal": m(subtotal), "shipping": m(shipping_amount), "taxes": taxes, "total_taxes": m(d(so, "total_taxes")),
                    "grand_total": m(d(so, "grand_total")), "rounding_adjustment": m(d(so, "rounding_adjustment")), "rounded_total": m(d(so, "rounded_total"))},
-        "payments": requests.iter().map(|r| request_view(r, store)).collect::<Vec<_>>(),
+        "payments": pays.iter().map(|p| payment_view(p, store)).collect::<Vec<_>>(),
         "gift_card": crate::gift_card::view(tx, ctx.tenant, so).await?,
     }))
 }
@@ -250,25 +239,30 @@ async fn web_order_any(k: &Kernel, ctx: &Ctx, tx: &mut Tx, number: &str) -> Resu
     }
 }
 
-/// The payment request behind `id`, if the order token is the request's order's token.
-pub async fn request_for_token(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, request: &str, order_token: &str, key: Option<&Derived>) -> Result<Value> {
-    let hidden = || Error::NotFound("payment request".into());
-    let pr_id = Uuid::parse_str(request.trim()).map_err(|_| hidden())?;
-    let pr = match get(k, ctx, tx, "PaymentRequest", pr_id).await {
-        Ok(pr) => pr,
+/// The payment behind `id`, if the order token is its order's token.
+pub async fn payment_for_token(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, payment: &str, order_token: &str, key: Option<&Derived>) -> Result<Value> {
+    let hidden = || Error::NotFound("payment".into());
+    let pay_id = Uuid::parse_str(payment.trim()).map_err(|_| hidden())?;
+    let p = match payments::read(k, ctx, tx, pay_id).await {
+        Ok(p) => p,
         Err(Error::NotFound(_)) => return Err(hidden()),
         Err(e) => return Err(e),
     };
-    let so = id(&pr, "sales_order").ok_or_else(hidden)?;
+    let so = p.source_id.filter(|_| p.source_entity.as_deref() == Some("SalesOrder")).ok_or_else(hidden)?;
     if !token::order_token_valid(so, order_token, key) {
         return Err(hidden());
     }
-    Ok(request_view(&pr, store))
+    Ok(payment_view(&p, store))
 }
 
-/// A new payment request for an unpaid order (after a failed, expired or abandoned payment). An
-/// open request of the same method is returned instead of a second one.
-pub async fn pay_again(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &Doc, gateway: &str, return_url: Option<String>) -> Result<Value> {
+/// Why paying again answered no payment: the earlier one, on another method, is closing (S1 2.16 rule 4: a new
+/// payment is asked only once the old one ended). The storefront tries again when it has.
+pub const CLOSING: &str = "the earlier payment is closing";
+
+/// Pays an unpaid order again (after a failed, expired or abandoned payment): a live payment on the same method is
+/// answered; one on another method is voided and the caller told to try again once it ended; with none live, a new
+/// payment is asked, as `person` (an outside shopper stays outside).
+pub async fn pay_again(k: &Kernel, person: &Ctx, tx: &mut Tx, store: &Store, so: &Doc, gateway: &str, return_url: Option<String>) -> Result<Value> {
     if !valid_gateway(gateway) {
         return Err(Error::field("payment_method", "choose one of the store's payment methods"));
     }
@@ -277,29 +271,24 @@ pub async fn pay_again(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &D
         return Err(Error::invalid("this order can no longer be paid"));
     }
     let so_id = id(so, "id").ok_or_else(|| Error::internal("order without id"))?;
-    let requests = find(k, ctx, tx, "PaymentRequest", vec![Filter::eq("sales_order", so_id.to_string())], Some("created_at desc"), 50).await?;
-    // What is left to pay: the total less everything paid (a gift card's part among it) and less what a card
-    // holds for the order until the rest is paid. A card that paid part leaves the rest payable.
-    let paid: Decimal = requests.iter().filter(|r| s(r, "status") == Some("Paid") && d(r, "docstatus") == Decimal::ONE).map(|r| d(r, "amount")).sum();
-    let held = d(so, "commerce_card_held");
-    let due = d(so, "rounded_total") - paid - held;
+    let pays = payments::of_order(k, person, tx, so_id).await?;
+    // What is left to pay: the total less what payments took, what a card paid and what a card holds until the rest is paid.
+    let taken: Decimal = pays.iter().map(Pay::taken).sum();
+    let due = d(so, "rounded_total") - taken - d(so, "commerce_paid_by_card") - d(so, "commerce_card_held");
     if due <= Decimal::ZERO {
         return Err(Error::invalid("this order is already paid"));
     }
-    let now = crate::now();
-    let open = |r: &&Doc| {
-        s(r, "status") == Some("Initiated")
-            && s(r, "expires_at").and_then(|t| ferrum_kernel::value::parse_datetime(t).ok()).is_none_or(|t| t > now)
-            && d(r, "docstatus") == Decimal::ONE
-    };
-    if let Some(current) = requests.iter().find(open) {
-        if s(current, "gateway") == Some(gateway) {
-            return Ok(request_view(current, store));
+    if let Some(current) = pays.iter().find(|p| p.live()) {
+        if current.account.is_some() && current.account == method.pay_account {
+            return Ok(payment_view(current, store));
         }
-        // Switching methods: the old request stops being payable.
-        k.cancel_tx(ctx, tx, "PaymentRequest", id(current, "id").unwrap_or_default(), None).await?;
+        // Switching methods: the old payment stops being payable first; the new one is asked once it ended.
+        payments::void(k, person, tx, current, "the payer chose another way to pay").await?;
+        return Err(Error::Conflict(CLOSING.into()));
     }
-    Ok(request_view(&payment::open_request(k, ctx, tx, store, so, &method, return_url, due).await?, store))
+    let n = pays.len() + 1;
+    let ask = payments::Ask { method: &method, amount: due, purpose: "order".into(), n, return_url, invoice: None, save_method: false };
+    Ok(payment_view(&payments::ask(k, person, tx, store, so, ask).await?, store))
 }
 
 async fn code_of(k: &Kernel, ctx: &Ctx, tx: &mut Tx, cache: &mut HashMap<Uuid, String>, cur: Option<Uuid>) -> Result<Option<String>> {

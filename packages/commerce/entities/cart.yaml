@@ -81,7 +81,7 @@
     - {name: base_grand_total, type: currency, read_only: true}
     - {name: last_activity, type: datetime, read_only: true, in_list: true}
     - {name: sales_order, type: link, to: SalesOrder, read_only: true, in_filter: true}
-    - {name: payment_request, type: link, to: PaymentRequest, read_only: true}
+    - {name: payment, type: data, max_length: 36, read_only: true}
     - {name: ordered_at, type: datetime, read_only: true}
     - {name: phone_verification, type: data, read_only: true, hidden: true, max_length: 36, description: "The Telecom verification asked for the cart's phone before cash on delivery"}
     - {name: token_hash, type: data, read_only: true, hidden: true, unique: true, max_length: 64}
@@ -146,7 +146,7 @@
                   returns: {type: object, properties: {
                     id: {type: string, format: uuid, x-ferrum-link: ShoppingCart},
                     sales_order: {type: string, format: uuid, x-ferrum-link: SalesOrder}, number: {type: string},
-                    payment_request: {type: [string, "null"], format: uuid, x-ferrum-link: PaymentRequest},
+                    payment: {type: [string, "null"], format: uuid, x-ferrum-link: PaymentIntent},
                     rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "A submitted web order for the cart, the customer it belongs to, and its payment request when something is left to pay, committed with this receipt; the confirmation mail and the gateway's collection follow the commit"}}
   form:
@@ -156,5 +156,5 @@
     - {label: Billing Address, collapsible: true, fields: [billing_same_as_shipping, bill_address_line1, bill_address_line2, bill_city, bill_state, bill_postal_code, bill_country]}
     - {label: Pricing, fields: [posting_date, currency, conversion_rate, price_list, tax_template, taxes, coupon_code, coupon, coupon_rule, channel, promotion_codes, applied_promotions, shipping_rule, shipping_amount, total_weight_kg]}
     - {label: Totals, fields: [item_count, total, total_discount, net_total, total_taxes, grand_total, rounding_adjustment, rounded_total, base_grand_total]}
-    - {label: Order, fields: [sales_order, payment_request, ordered_at, notes, reminder_consent]}
+    - {label: Order, fields: [sales_order, payment, ordered_at, notes, reminder_consent]}
   list: {columns: [email, status, item_count, grand_total, last_activity], sort: last_activity desc}

@@ -6,7 +6,7 @@
 use crate::cart::{self, address_text, goods};
 use crate::catalog::{allocate, available, available_by_warehouse, stock_items};
 use crate::store::Store;
-use crate::{coupon, gift_card, orders, payment, token};
+use crate::{coupon, gift_card, orders, payment, payments, token};
 use ferrum_domain::util::{b, d, get, id, money, rows, s, set, sys};
 use ferrum_kernel::vault::Derived;
 use ferrum_kernel::{Ctx, Doc, Error, FieldError, Filter, HookCtx, Kernel, Result, Tx, outbox};
@@ -329,6 +329,8 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
         ),
     };
     let sctx = sys(hc.ctx);
+    // The checkout's caller: the payment is asked as them (an outside shopper stays outside in Payments).
+    let person: &Ctx = hc.ctx;
     let (k, ctx) = (hc.kernel, &sctx);
     let tx = &mut *hc.tx;
     let store = Store::load(k, ctx, tx).await?;
@@ -338,7 +340,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
         Some("Ordered") if s(&cart, "checkout_key") == Some(client_key.as_str()) => {
             let so = id(&cart, "sales_order").ok_or_else(|| Error::internal("ordered cart without order"))?;
             let so = get(k, ctx, tx, "SalesOrder", so).await?;
-            return Ok(placed(cart_id, &so, s(&cart, "payment_request"), &store));
+            return Ok(placed(cart_id, &so, s(&cart, "payment"), &store));
         }
         Some("Ordered") => return Err(Error::Conflict("this cart has already been checked out".into())),
         Some("Expired") => return Err(Error::Conflict("this cart has expired; start a new cart".into())),
@@ -436,8 +438,25 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
         Some(card) => gift_card::pay(k, ctx, tx, &store, &so, card, &client_key).await?,
         None => Decimal::ZERO,
     };
+    let rest = d(&so, "rounded_total") - by_card;
     let request = match &method {
-        Some(m) => payment::create_request(k, ctx, tx, &store, &so, m, return_url).await?,
+        // Asked of Payments as the checkout's caller, so an outside shopper stays outside there.
+        Some(m) if rest > Decimal::ZERO => Some(
+            payments::ask(
+                k,
+                person,
+                tx,
+                &store,
+                &so,
+                payments::Ask { method: m, amount: rest, purpose: "order".into(), n: 1, return_url, invoice: None, save_method: false },
+            )
+            .await?,
+        ),
+        Some(m) => {
+            let status = if by_card > Decimal::ZERO { "Paid" } else { "Not Required" };
+            payment::set_order_status(k, ctx, tx, so_id, status, Some(&m.gateway)).await?;
+            None
+        }
         None if by_card < d(&so, "rounded_total") => {
             return Err(Error::field("payment_method", "the gift card does not cover the order: choose how to pay the rest"));
         }
@@ -456,7 +475,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
     let mut done = Doc::new();
     set(&mut done, "status", "Ordered");
     set(&mut done, "sales_order", so_id.to_string());
-    set(&mut done, "payment_request", json!(request.as_ref().and_then(|r| s(r, "id"))));
+    set(&mut done, "payment", json!(request.as_ref().map(|p| p.id.to_string())));
     set(&mut done, "checkout_key", client_key.as_str());
     set(&mut done, "ordered_at", crate::now_str());
     k.set_values_tx(ctx, tx, "ShoppingCart", cart_id, done).await?;
@@ -486,7 +505,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
     let event = json!({
         "sales_order": so_id, "number": number, "customer": customer, "email": s(&cart, "email"), "name": s(&cart, "contact_name"),
         "currency": store.currency_code, "grand_total": money(d(&so, "rounded_total")), "payment_method": method.as_ref().map(|m| m.gateway.clone()), "paid_by_gift_card": money(by_card),
-        "payment_request": request.as_ref().and_then(|r| s(r, "id")),
+        "payment": request.as_ref().map(|p| p.id),
     });
     outbox::enqueue(tx, ctx.tenant, "commerce.order_placed", Some("SalesOrder"), Some(so_id), event).await?;
     let amount = crate::pages::money(&store.currency_code, &d(&so, "rounded_total").to_string(), store.precision);
@@ -517,32 +536,33 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
         secret.push("manage_token".to_string());
     }
     crate::tell::message(k, tx, ctx, "commerce.order_placed", so_id, s(&cart, "email"), values, secret).await?;
-    Ok(placed(cart_id, &so, request.as_ref().and_then(|r| s(r, "id")), &store))
+    let payment = request.as_ref().map(|p| p.id.to_string());
+    Ok(placed(cart_id, &so, payment.as_deref(), &store))
 }
 
 /// What checking out answers: the cart, its order and what is left to pay, as the contract declares.
-fn placed(cart: Uuid, so: &Doc, payment_request: Option<&str>, store: &Store) -> Value {
+fn placed(cart: Uuid, so: &Doc, payment: Option<&str>, store: &Store) -> Value {
     json!({
         "id": cart,
         "sales_order": s(so, "id"),
         "number": s(so, "number"),
-        "payment_request": payment_request,
+        "payment": payment,
         "rounded_total": d(so, "rounded_total").to_string(),
         "currency": store.currency_code,
     })
 }
 
 /// What the storefront answers a checkout (also a repeat with the same key): the order as the shopper sees it, its
-/// token and link, and the payment request still to pay.
+/// token and link, and the payment still to pay.
 pub async fn response(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so_id: Uuid, key: &Derived) -> Result<Value> {
     let so = get(k, ctx, tx, "SalesOrder", so_id).await?;
     let view = orders::order_view(k, &sys(ctx), tx, store, &so).await?;
     // The one still to pay (beside a gift card's, already paid), else the latest.
     let payments = view["payments"].as_array().cloned().unwrap_or_default();
-    let active = payments.iter().find(|p| p["status"] == json!("Initiated")).or(payments.first()).cloned().unwrap_or(Value::Null);
+    let active = payments.iter().find(|p| p["pay_url"].is_string()).or(payments.first()).cloned().unwrap_or(Value::Null);
     let token = token::order_token(key, so_id);
     let link = s(&so, "number").zip(store.store_url.as_deref()).map(|(number, url)| orders::tracking_url(url, number, &token));
-    Ok(json!({"order": view, "order_token": token, "order_link": link, "payment_request": active}))
+    Ok(json!({"order": view, "order_token": token, "order_link": link, "payment": active}))
 }
 
 #[cfg(test)]

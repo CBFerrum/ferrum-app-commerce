@@ -1,0 +1,143 @@
+# The stand-in's description, as a package's `connections:` block writes one: what tests/common/fakepay.rs serves, in
+# the first release's engine's shape (ids Ferrum chooses, HE_01 for a repeated id, HE_02 for an unknown one, notices
+# signed with HMAC-SHA512). BASE is the stand-in's address. It proves nothing about any real provider.
+connections:
+  - name: fakepay
+    label: Fake Pay
+    description:
+      base: BASE
+      auth: {type: header, header: api-key, secret: api_key}
+      apps: [payments]
+      exclusive: true
+      timeout_ms: 1500
+      inbound:
+        verify: {type: signature, header: x-webhook-signature-512, secret: webhook_secret, algorithm: sha512}
+        delivery_at: /event_id
+        handler: payments
+      operations:
+        get_account:
+          path: /account
+          result: {account: /merchant_id, settles: /currencies}
+        open_payment:
+          method: POST
+          path: /payments
+          body: '{"payment_id": {{ inputs.id | json }}, "amount": {{ inputs.amount | json }}, "currency": {{ inputs.currency | json }}, "capture_method": {{ inputs.capture | json }}, "metadata": {"ours": {{ inputs.ours | json }}, "attempt": {{ inputs.attempt | json }}}, "return_url": {{ inputs.return_url | json }}, "expires_at": {{ inputs.expires_at | json }}, "profile_id": {{ inputs.profile | default(none) | json }}}'
+          exists_if: "has(answer.error) && answer.error.code == 'HE_01'"
+          result: &payment {ref: /payment_id, kind: {expr: "'payment'"}, ours: /metadata/ours, attempt: /metadata/attempt, status: /status, amount: /amount, currency: /currency, authorized: /amount_capturable, authorization_ref: /payment_id, captures: /captures, next_action_url: /payment_link/link, failure: /error_message, processor: /merchant_connector_id, attempts: /attempts, profile: /profile_id}
+        get_payment:
+          path: '/payments/{{ inputs.ref }}'
+          result: *payment
+        cancel_payment:
+          method: POST
+          path: '/payments/{{ inputs.ref }}/cancel'
+          body: '{}'
+          result: *payment
+        capture_payment:
+          method: POST
+          path: '/payments/{{ inputs.authorization_ref }}/capture'
+          body: '{"amount_to_capture": {{ inputs.amount | json }}}'
+          result: *payment
+        complete_payment:
+          method: POST
+          path: '/payments/{{ inputs.ref }}/complete'
+          body: '{"capture": {{ inputs.capture | json }}}'
+          result: *payment
+        refund:
+          method: POST
+          path: /refunds
+          body: '{"payment_id": {{ inputs.ref | json }}, "refund_id": {{ inputs.ours | json }}, "amount": {{ inputs.amount | json }}, "reason": {{ inputs.reason | json }}}'
+          exists_if: "has(answer.error) && answer.error.code == 'HE_01'"
+          result: &refund {ref: /refund_id, kind: {expr: "'refund'"}, ours: /refund_id, payment_ref: /payment_id, status: /status, amount: /amount, currency: /currency, failure: /error_message}
+        get_refund:
+          path: '/refunds/{{ inputs.ref }}'
+          result: *refund
+        # An engine's accounts (docs/providers/README.md, "An engine's accounts"), read only when meta.payments.engine
+        # names them (the tests' engine worlds add it). The stand-in answers in Payments' canonical shapes.
+        check_key:
+          path: '/account/{{ inputs.merchant }}/business_profile'
+          credentials: false
+          headers: {api-key: '{{ inputs.api_key }}'}
+        make_profile:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/business_profile'
+          body: '{"profile_name": {{ inputs.name | json }}, "return_url": {{ inputs.return_url | json }}, "webhook_details": {"webhook_url": {{ connection.inbound_url | json }}}, "payment_response_hash_key": {{ secret.webhook_secret | json }}, "is_auto_retries_enabled": {{ inputs.retries | json }}, "payment_link_config": {"domain_name": null}}'
+          result: &profile {account: /profile_id, profile: /profile_id, webhook_url: /webhook_details/webhook_url, return_url: /return_url, page_domain: /payment_link_config/domain_name, retries: /is_auto_retries_enabled}
+        read_profile:
+          path: '/account/{{ inputs.merchant }}/business_profile/{{ inputs.profile }}'
+          result: *profile
+        set_profile:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/business_profile/{{ inputs.profile }}'
+          body: '{"return_url": {{ inputs.return_url | json }}, "webhook_details": {"webhook_url": {{ connection.inbound_url | json }}}, "payment_response_hash_key": {{ secret.webhook_secret | json }}, "is_auto_retries_enabled": {{ inputs.retries | json }}, "payment_link_config": {"domain_name": null}}'
+          result: *profile
+        connectors:
+          path: '/account/{{ inputs.merchant }}/connectors'
+          result: {items: /items}
+        make_connector:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/connectors'
+          body: '{"connector_type": "payment_processor", "connector_name": {{ inputs.name | json }}, "connector_label": {{ inputs.label | json }}, "profile_id": {{ inputs.profile | json }}, "disabled": true, "test_mode": {{ inputs.test_mode | json }}, "payment_methods_enabled": {{ inputs.methods | json }}, "connector_account_details": {{ secret[inputs.slot] }}{% if inputs.webhook_slot %}, "connector_webhook_details": {"merchant_secret": {{ secret[inputs.webhook_slot] | json }}}{% endif %}}'
+          result: &connector {id: /id, name: /name, label: /label, profile: /profile, disabled: /disabled, test_mode: /test_mode, methods: /methods, masked: /masked}
+        read_connector:
+          path: '/account/{{ inputs.merchant }}/connectors/{{ inputs.id }}'
+          result: *connector
+        set_connector:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/connectors/{{ inputs.id }}'
+          body: '{"disabled": {{ inputs.disabled | json }}{% if inputs.test_mode is not none %}, "test_mode": {{ inputs.test_mode | json }}{% endif %}{% if inputs.methods is not none %}, "payment_methods_enabled": {{ inputs.methods | json }}{% endif %}{% if inputs.slot %}, "connector_account_details": {{ secret[inputs.slot] }}{% endif %}{% if inputs.webhook_slot %}, "connector_webhook_details": {"merchant_secret": {{ secret[inputs.webhook_slot] | json }}}{% endif %}}'
+          result: *connector
+        drop_connector:
+          method: DELETE
+          path: '/account/{{ inputs.merchant }}/connectors/{{ inputs.id }}'
+        routing:
+          path: '/account/{{ inputs.merchant }}/routing/{{ inputs.profile }}/active'
+          result: {routing: /routing}
+        make_routing:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/routing/{{ inputs.profile }}'
+          body: '{"kind": {{ inputs.kind | json }}, "connectors": {{ inputs.connectors | json }}}'
+          result: {id: /id}
+        activate_routing:
+          method: POST
+          path: '/account/{{ inputs.merchant }}/routing/{{ inputs.profile }}/activate/{{ inputs.id }}'
+          body: '{}'
+          result: {id: /id}
+        payments_since:
+          path: '/account/{{ inputs.merchant }}/payments/since/{{ inputs.since }}/after/{{ inputs.after }}'
+          result: {refs: /refs}
+        admin_read:
+          path: '/accounts/{{ inputs.merchant }}'
+      meta:
+        payments:
+          version: 1
+          amounts: minor
+          times: unix
+          capture: [automatic, manual]
+          partial_capture: true
+          auth_days: 7
+          completes: payer
+          session_minutes: {min: 30}
+          idempotency_hours: 0
+          settle_minutes: 60
+          finds: {payment: {sees_ours: true, pages: true}, refunds: {sees_ours: true, pages: true}}
+          chosen_ids: [open, refund]
+          saved_methods: false
+          setup: false
+          ops:
+            whoami: get_account
+            open: open_payment
+            get: {payment: get_payment, refund: get_refund}
+            close: {payment: cancel_payment}
+            capture: capture_payment
+            refund: refund
+          status:
+            payment: {requires_payment_method: awaiting_payer, requires_customer_action: awaiting_payer, approved: approved, processing: processing,
+                      requires_capture: authorized, succeeded: captured, cancelled: closed, failed: failed, expired: attempt_over}
+            refund: {pending: pending, succeeded: succeeded, failed: failed}
+          risk: {normal: Normal, elevated: Elevated}
+          checkout_hosts: [pay.fakepay.test]
+          notices:
+            type_at: /event_type
+            rules:
+              - {type: "payment_*", sync: intent, kind: payment, ref_at: /content/object/payment_id}
+              - {type: "refund_*", sync: refund, kind: refund, ref_at: /content/object/refund_id}

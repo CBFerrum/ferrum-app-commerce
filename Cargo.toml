@@ -31,13 +31,15 @@ base64 = "0.22"
 ferrum-apps = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 # Checkout creates contacts and addresses when the CRM app is installed: tested with the real app.
 ferrum-app-crm = { git = "https://github.com/CBFerrum/ferrum-app-crm", branch = "main" }
+# A web order's payments are the Payments app's (its operations, through `uses`): tested with the real app and its stand-in provider.
+ferrum-app-payments = { git = "https://github.com/CBFerrum/ferrum-app-payments", branch = "main" }
 # Cash on delivery's phone check is Telecom's verification: tested with the real app and its simulator.
 ferrum-app-telecom = { git = "https://github.com/CBFerrum/ferrum-app-telecom", branch = "main" }
 # Store Subscriptions are Finance's subscriptions: tested with the real add-on.
 ferrum-finance = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
 # Item variants are Stock Operations': tested with the real add-on.
 ferrum-stock-ops = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
-tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 
 [lints.clippy]
 # Deliberate patterns shared with the platform: sqlx row tuples, index-based maths, engine entry points.

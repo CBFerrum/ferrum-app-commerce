@@ -412,7 +412,7 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         }
         ("POST", ["orders", "pay"]) => {
             let body = r.body()?;
-            ok(pay(k, r, &body, None).await?)
+            pay(k, r, &body, None).await
         }
         // The store's people, at the desk: what may come back on an order, and what a choice comes to.
         ("POST", ["desk", "refund-plan"]) => {
@@ -477,7 +477,7 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
         ("POST", ["orders", number, "pay"]) => {
             r.signed_in()?;
             let body = r.body()?;
-            ok(pay(k, r, &body, Some(number)).await?)
+            pay(k, r, &body, Some(number)).await
         }
         ("POST", ["orders", number, "reorder"]) => {
             let user = r.signed_in()?;
@@ -517,9 +517,9 @@ async fn read_route(k: &Kernel, r: &Req<'_>, segs: &[&str]) -> Result<Value> {
             let (reviews, next) = catalog::reviews(&mut tx, r.ctx.tenant, id(&wi, "id").unwrap_or_default(), limit, r.query("cursor")).await?;
             json!({"reviews": reviews, "next_cursor": next})
         }
-        ("GET", ["payment-requests", request]) => {
-            let token = r.header("x-order-token").ok_or_else(|| Error::NotFound("payment request".into()))?;
-            orders::request_for_token(k, &r.ctx, &mut tx, &store, request, token, key.as_ref()).await?
+        ("GET", ["payments", payment]) => {
+            let token = r.header("x-order-token").ok_or_else(|| Error::NotFound("payment".into()))?;
+            orders::payment_for_token(k, &r.ctx, &mut tx, &store, payment, token, key.as_ref()).await?
         }
         ("POST", ["orders", "lookup"]) => {
             let body = r.body()?;
@@ -552,12 +552,15 @@ fn subscribed(ctx: &Ctx) -> Result<()> {
     }
 }
 
-/// Pays an unpaid order again: guests identify it like a lookup, signed-in customers by number.
-async fn pay(k: &Kernel, r: &Req<'_>, body: &Map<String, Value>, own: Option<&str>) -> Result<Value> {
+/// Pays an unpaid order again: guests identify it like a lookup, signed-in customers by number. While an earlier
+/// payment on another method is closing the answer is 409 `{retry: true}`: the storefront tries again in a moment.
+async fn pay(k: &Kernel, r: &Req<'_>, body: &Map<String, Value>, own: Option<&str>) -> Result<(u16, Value)> {
     let gateway = text(body, "payment_method")?.to_string();
     // The key the order token names, taken before the transaction.
     let key = token::presented(k, r.ctx.tenant, body.get("token").and_then(Value::as_str)).await?;
-    with_retry(|| async {
+    // The payment is asked as the shopper (an outside caller stays outside in Payments), else as the storefront.
+    let person = r.user.filter(|u| u.outside).unwrap_or(&r.ctx);
+    let out = with_retry(|| async {
         let mut tx = k.db.tenant_tx(r.ctx.tenant).await?;
         let store = Store::load(k, &r.ctx, &mut tx).await?;
         let so = match (own, r.user) {
@@ -565,11 +568,17 @@ async fn pay(k: &Kernel, r: &Req<'_>, body: &Map<String, Value>, own: Option<&st
             _ => orders::guest_order(k, &r.ctx, &mut tx, text(body, "number")?, text(body, "email")?, text(body, "token")?, key.as_ref()).await?,
         };
         let return_url = checkout::return_url(&store, body.get("return_url"))?;
-        let pr = orders::pay_again(k, &r.ctx, &mut tx, &store, &so, &gateway, return_url).await?;
+        let paid = orders::pay_again(k, person, &mut tx, &store, &so, &gateway, return_url).await;
+        // The void of the earlier payment is kept even though no new payment is asked yet.
         tx.commit().await?;
-        Ok(json!({"payment_request": pr}))
+        paid
     })
-    .await
+    .await;
+    match out {
+        Ok(p) => Ok((200, json!({"payment": p}))),
+        Err(Error::Conflict(m)) if m == orders::CLOSING => Ok((409, json!({"retry": true, "reason": m}))),
+        Err(e) => Err(e),
+    }
 }
 
 #[async_trait]

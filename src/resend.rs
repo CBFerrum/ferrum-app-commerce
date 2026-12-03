@@ -48,23 +48,16 @@ async fn values(hc: &mut HookCtx<'_>, store: &Store, so: &Doc, template: &str) -
         }
         "commerce.payment_received" | "commerce.payment_failed" => {
             let wanted = if template == "commerce.payment_received" { "Paid" } else { "Failed" };
-            let found = find(
-                hc.kernel,
-                &sctx,
-                hc.tx,
-                "PaymentRequest",
-                vec![Filter::eq("sales_order", so_id.to_string()), Filter::eq("status", wanted)],
-                Some("created_at desc"),
-                1,
-            )
-            .await?;
-            let Some(pr) = found.first() else { return Err(Error::invalid(format!("this order has no {} payment to tell of", wanted.to_lowercase()))) };
+            // What Payments says of the order's payments, read now: the newest that took money, or that failed.
+            let pays = crate::payments::of_order(hc.kernel, &sctx, hc.tx, so_id).await?;
+            let found = pays.iter().find(|p| if wanted == "Paid" { p.taken() > Decimal::ZERO } else { p.status == "Failed" });
+            let Some(p) = found else { return Err(Error::invalid(format!("this order has no {} payment to tell of", wanted.to_lowercase()))) };
             if wanted == "Paid" {
-                let gateway = s(pr, "gateway").unwrap_or_default();
-                v.insert("amount".into(), json!(money_of(s(pr, "currency_code").unwrap_or_default(), d(pr, "amount"))));
+                let gateway = s(so, "commerce_payment_method").unwrap_or_default();
+                v.insert("amount".into(), json!(money_of(&store.currency_code, p.taken())));
                 v.insert("method".into(), json!(store.method(gateway).map(|m| m.label.clone()).unwrap_or_else(|| gateway.to_string())));
             } else {
-                v.insert("reason".into(), json!(s(pr, "failure_reason")));
+                v.insert("reason".into(), json!(Value::Null));
             }
         }
         _ => {

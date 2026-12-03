@@ -40,16 +40,14 @@ pub fn parse(body: &Map<String, Value>) -> Result<Option<Card>> {
     Ok(Some(Card { code, pin: text("pin") }))
 }
 
-/// What gift cards paid of an order.
+/// What gift cards paid of an order: the order's own note of it (set when the card's receipt was made).
 pub async fn paid(tx: &mut Tx, tenant: Uuid, so: Uuid) -> Result<Decimal> {
-    Ok(sqlx::query_scalar(
-        "select coalesce(sum(amount), 0) from e_payment_request where tenant_id = $1 and sales_order = $2 and gateway = $3 and status = 'Paid' and docstatus = 1",
-    )
-    .bind(tenant)
-    .bind(so)
-    .bind(GIFT_CARD)
-    .fetch_one(&mut **tx)
-    .await?)
+    Ok(sqlx::query_scalar("select coalesce((ext->>'commerce_paid_by_card')::numeric, 0) from e_sales_order where tenant_id = $1 and id = $2")
+        .bind(tenant)
+        .bind(so)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or_default())
 }
 
 /// A refusal of ERP's about the card, said about the card.
@@ -183,41 +181,18 @@ pub async fn pay(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &Doc, ca
     Ok(amount)
 }
 
-/// What the card took, as a paid `Gift Card` payment request on the order (so its payments, status and
-/// refunds read it as any other) and the order's own note of it.
-async fn record_paid(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so: &Doc, amount: Decimal, pe: Uuid) -> Result<()> {
+/// What the card took: the order's note of it (`commerce_paid_by_card`, `commerce_card_entry`) and the receipt named
+/// as the order's (`payments_source_*`, the fields Payments names its own receipts by), so the order's receipts are
+/// found and applied to its invoice alike (`payment::apply_advances`).
+async fn record_paid(k: &Kernel, ctx: &Ctx, tx: &mut Tx, _store: &Store, so: &Doc, amount: Decimal, pe: Uuid) -> Result<()> {
     let so_id = id(so, "id").ok_or_else(|| Error::internal("order without id"))?;
-    let (code, _) = ferrum_domain::util::currency(k, ctx, tx, store.currency).await?;
-    let mut pr = Doc::new();
-    for (f, v) in [
-        ("company", json!(s(so, "company"))),
-        ("sales_order", json!(so_id.to_string())),
-        ("order_number", json!(s(so, "number"))),
-        ("customer", json!(s(so, "customer"))),
-        ("payer_name", json!(s(so, "customer_name"))),
-        ("payer_email", json!(s(so, "commerce_contact_email"))),
-        ("gateway", json!(GIFT_CARD)),
-        ("currency", json!(s(so, "currency"))),
-        ("currency_code", json!(code)),
-        ("amount", money(amount)),
-        ("status", json!("Initiated")),
-    ] {
-        pr.insert(f.into(), v);
-    }
-    let draft = k.insert_tx(ctx, tx, "PaymentRequest", pr).await?;
-    let pr_id = id(&draft, "id").ok_or_else(|| Error::internal("payment request without id"))?;
-    k.submit_tx(ctx, tx, "PaymentRequest", pr_id, None).await?;
     let mut v = Doc::new();
-    set(&mut v, "status", "Paid");
-    set(&mut v, "paid_at", crate::now_str());
-    set(&mut v, "payment_entry", pe.to_string());
-    k.set_values_tx(ctx, tx, "PaymentRequest", pr_id, v).await?;
-    let mut v = Doc::new();
-    set(&mut v, "commerce_sales_order", so_id.to_string());
-    set(&mut v, "commerce_payment_request", pr_id.to_string());
-    k.set_values_tx(ctx, tx, "PaymentEntry", pe, v).await?;
+    set(&mut v, "payments_source_entity", "SalesOrder");
+    set(&mut v, "payments_source_id", so_id.to_string());
+    k.set_values_tx(&ferrum_domain::util::sys(ctx), tx, "PaymentEntry", pe, v).await?;
     let mut v = Doc::new();
     set(&mut v, "commerce_paid_by_card", money(amount));
+    set(&mut v, "commerce_card_entry", pe.to_string());
     if can_hold(ctx) {
         set(&mut v, "commerce_card_held", money(Decimal::ZERO));
         set(&mut v, "commerce_card_hold", Value::Null);
@@ -237,14 +212,8 @@ pub async fn settle(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, so_id: Uu
     if held <= Decimal::ZERO || d(&so, "docstatus") != Decimal::ONE {
         return Ok(());
     }
-    let others: Decimal = sqlx::query_scalar(
-        "select coalesce(sum(amount), 0) from e_payment_request where tenant_id = $1 and sales_order = $2 and status = 'Paid' and docstatus = 1 and gateway <> $3",
-    )
-    .bind(ctx.tenant)
-    .bind(so_id)
-    .bind(GIFT_CARD)
-    .fetch_one(&mut **tx)
-    .await?;
+    // What the other payments took, read from Payments (captured, not late).
+    let others: Decimal = crate::payments::of_order(k, ctx, tx, so_id).await?.iter().map(|p| p.taken()).sum();
     if others + held < d(&so, "rounded_total") {
         return Ok(());
     }

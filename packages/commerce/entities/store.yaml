@@ -15,11 +15,12 @@
   label: Store Payment Method
   kind: child
   fields:
-    - {name: gateway, type: data, required: true, max_length: 40, in_list: true, description: "A payment gateway plugin's name, or Manual or Cash on Delivery"}
+    - {name: gateway, type: data, required: true, max_length: 40, in_list: true, description: "The method's key: Manual, Cash on Delivery, or a short lowercase name for an online method"}
     - {name: label, type: data, required: true, max_length: 100, in_list: true, description: Shown to customers at checkout}
     - {name: enabled, type: check, default: true, in_list: true}
-    - {name: payment_account, type: link, to: Account, link_filters: {company: {from: parent.company}, is_group: false}, description: "Bank or cash account the payments are booked to (empty: the company's default bank account)"}
-    - {name: expiry_minutes, type: int, default: 60, min: 0, max: 525600, in_list: true, description: "Unpaid payment requests expire after this many minutes; 0 = never"}
+    - {name: pay_account, type: link, to: PaymentAccount, link_filters: {company: {from: parent.company}, disabled: false}, label: Payment Account, in_list: true, description: "Where Payments takes this method's money: a manual account for Manual and Cash on Delivery, a provider's account for an online method"}
+    - {name: expiry_minutes, type: int, default: 60, min: 0, max: 525600, in_list: true, description: "Unpaid payments expire after this many minutes; 0 = 90 days"}
+    - {name: capture_on_shipment, type: check, label: Take the Money at the First Shipment, description: "The payment is only held at checkout (where the provider can hold one) and taken when the first parcel ships"}
     - {name: instructions, type: text, max_length: 2000, description: "Shown to the customer after checkout, e.g. bank transfer details"}
 
 - name: StoreSettings

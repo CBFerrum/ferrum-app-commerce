@@ -3,7 +3,7 @@
 //!
 //! Drives the storefront exactly as a browser would — through the package's `Site` handler,
 //! public and signed in — and confirms payments the way a gateway plugin does: as its service
-//! user, through the payment request's `mark_paid` action.
+//! user, paid through the Payments app's stand-in provider (`payments_fake/`), whose events Commerce's sink follows.
 
 use ferrum_kernel::tenant::NewTenant;
 use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, HookRegistry, Kernel, KernelSettings, ListQuery, Site, SiteRequest};
@@ -14,6 +14,12 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Payments' stand-in provider (copied unchanged from `ferrum-app-payments/tests/common/`).
+#[path = "payments_fake/fakepay.rs"]
+#[allow(dead_code)]
+mod fakepay;
+use fakepay::Fake;
 
 fn obj(v: Value) -> Doc {
     v.as_object().cloned().unwrap()
@@ -49,6 +55,8 @@ async fn kernel(db: Db) -> Arc<Kernel> {
 async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+    // A web order's payments are the Payments app's.
+    packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
     // The Phone Check connector needs Telecom, which most of these tests do not install (Bookings leaves its connector out alike).
     let connector = |n: &str| telecom || n != "commerce_telecom";
     packages.extend(ferrum_app_commerce::packages().expect("app packages").into_iter().filter(|p| connector(p.name())));
@@ -67,6 +75,9 @@ async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
+    hooks.app("payments", &[], ferrum_app_payments::register);
+    let payments_packages: Vec<String> = ferrum_app_payments::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    hooks.own("payments", &payments_packages);
     // Commerce's own packages, as the server says an app owns them: its calls through `uses` are granted by them.
     let commerce_packages: Vec<String> = ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|n| connector(n)).collect();
     hooks.app("commerce", &[], ferrum_app_commerce::register);
@@ -85,10 +96,13 @@ async fn kernel_with(db: Db, telecom: bool) -> Arc<Kernel> {
     // Messages with a secret value (a gift card's code) are sealed by the vault while they wait; the mailer opens them.
     // Telecom's simulator connects only on a server that knows its own address (its status reports are posted to it); nothing
     // listens there in these tests, so a report's delivery is left failing and nothing here waits for one.
-    let settings = if telecom {
-        KernelSettings { public_url: Some("http://127.0.0.1:9".into()), webhooks_allow_private: true, ..Default::default() }
-    } else {
-        KernelSettings::default()
+    // Payments' stand-in provider listens on this machine; Telecom's simulator connects only on a server that knows
+    // its own address.
+    let settings = KernelSettings {
+        connection_hosts: vec!["127.0.0.1".into()],
+        public_url: Some("http://127.0.0.1:9".into()),
+        webhooks_allow_private: telecom,
+        ..Default::default()
     };
     Kernel::boot(db, catalog, hooks, settings, Some(Arc::new(Captured))).await.expect("boot")
 }
@@ -134,15 +148,118 @@ async fn opened_mails(t: &T, to: &str) -> Vec<(String, String)> {
     SENT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|m| m.0 == to).map(|m| (m.1.clone(), m.2.clone())).collect()
 }
 
-/// A gateway's service user, as its plugin acts.
-async fn gateway(t: &T, name: &str) -> Ctx {
-    let role = format!("plugin:{name}");
-    for entity in ["PaymentRequest", "PaymentException", "OrderRefund"] {
-        let p = PermissionDef { entity: entity.into(), read: true, write: true, ..Default::default() };
-        t.k.set_role_permission(&t.ctx, &role, &p).await.unwrap();
+/// What Payments takes a test store's money through: the stand-in provider, a card account on it (taking at once), a
+/// held-card account (taking at shipment) and a manual account (bank transfer and cash on delivery).
+#[derive(Clone)]
+struct PayKit {
+    fake: Fake,
+    card: Uuid,
+    held: Uuid,
+    bank: Uuid,
+}
+
+/// The test's Payments kit (each scenario makes its own; scenarios run one at a time).
+static PAY: Mutex<Option<PayKit>> = Mutex::new(None);
+
+fn kit() -> PayKit {
+    PAY.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the store's payment accounts (payments_for)")
+}
+
+/// A person's context at a screen, stepped up just now (Payments' `common::request`).
+async fn screen(k: &Kernel, of: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Token });
+    let c = k.request_ctx_as(of.tenant, of.user, None, "it".into(), &entry, true).await.expect("a request's context");
+    Ctx { proof: ferrum_kernel::controls::Proof::Person { at: Some(chrono::Utc::now()), staff: true }, ..c }
+}
+
+/// The stand-in's description, its address filled in (Payments' `common::description`).
+fn stand_in(fake: &Fake) -> Value {
+    let text = include_str!("payments_fake/fakepay.yaml");
+    let files: std::collections::BTreeMap<String, String> =
+        [("package.yaml".to_string(), format!("package: fakepay\nversion: 0.1.0\n{text}"))].into_iter().collect();
+    let pkg = ferrum_meta::catalog::load_package_files(&files).expect("fakepay.yaml");
+    serde_json::from_str(&pkg.manifest.connections[0]["description"].to_string().replace("BASE", &fake.base())).unwrap()
+}
+
+/// The provider's id of a payment's attempt (Payments' `World::chosen`).
+fn chosen(pi: Uuid, attempt: i32) -> String {
+    let a = |n: i32| b"0123456789abcdefghijklmnopqrstuvwxyz"[n as usize] as char;
+    let mut out = format!("fp{}{}", a(attempt / 36), a(attempt % 36));
+    out.push_str(&pi.simple().to_string());
+    out
+}
+
+/// The store's payment accounts in Payments, made by the administrator at a screen as Payments requires.
+async fn payments_for(t: &T, company: Uuid, code: &str) -> PayKit {
+    let fake = Fake::start(&[code]).await;
+    let admin = screen(&t.k, &t.ctx).await;
+    let input: ferrum_kernel::connections::ConnectionInput =
+        serde_json::from_value(json!({"name": "fakepay", "label": "fakepay", "description": stand_in(&fake),
+        "secrets": {"api_key": "sk_test_1", "webhook_secret": "whsec"}, "enabled": true}))
+        .expect("a connection");
+    let conn = ferrum_app_payments::save_connection(&t.k, t.ctx.tenant, None, &input).await.expect("the stand-in's connection");
+    let inr = t.find_one("Currency", json!({"code": code})).await;
+    let bank = t.find_one("Account", json!({"account_name": "Primary Bank", "company": company.to_string()})).await;
+    let walk_in = t.insert("Customer", json!({"customer_name": "Walk-in"})).await;
+    let account = |name: &str, conn: Option<Uuid>, capture: &str| {
+        json!({"account_name": name, "company": company, "connection_id": conn.map(|c| c.to_string()), "currency": inr["id"], "capture": capture,
+               "clearing_account": bank["id"], "default_customer": walk_in["id"], "instructions": "Pay to account 12345"})
+    };
+    let mut made = vec![];
+    for (name, conn, capture) in [("Cards", Some(conn), "Automatic"), ("Held cards", Some(conn), "Manual"), ("Bank transfer", None, "Automatic")] {
+        made.push(uid(&t.k.insert(&admin, "PaymentAccount", obj(account(name, conn, capture))).await.unwrap_or_else(|e| panic!("account {name}: {e:?}"))));
     }
-    let u = t.k.create_user(&t.ctx, &format!("{name}@plugins.ferrum.invalid"), &format!("Plugin: {name}"), None, &[role], false).await.unwrap();
-    t.k.load_ctx(t.ctx.tenant, u, None, format!("plugin-{name}")).await.unwrap()
+    let pk = PayKit { fake, card: made[0], held: made[1], bank: made[2] };
+    *PAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(pk.clone());
+    settle(t).await;
+    pk
+}
+
+/// Runs the queued jobs and hands out the events (Commerce's sink among their consumers) until nothing is left.
+async fn settle(t: &T) {
+    for _ in 0..60 {
+        let jobs = t.k.run_jobs_once(8).await.expect("jobs");
+        let events = t.k.dispatch_outbox_once().await.expect("events");
+        if jobs == 0 && events == 0 {
+            return;
+        }
+    }
+    panic!("jobs and events did not settle");
+}
+
+/// Payment `intent` runs out (its page closes): Payments' upkeep expires it, then the events run; Commerce's upkeep
+/// follows the order as a repair.
+async fn expire_payment(t: &T, intent: Uuid) {
+    settle(t).await;
+    t.sql(&format!("update e_payment_intent set expires_at = now() - interval '1 minute' where id = '{intent}'")).await;
+    ferrum_app_payments::maintenance(&t.k, t.ctx.tenant).await.expect("Payments' upkeep");
+    settle(t).await;
+    ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("Commerce's upkeep");
+    settle(t).await;
+}
+
+/// The provider refuses payment `intent` (a card declined), read back by Payments, then the events run.
+async fn fail_payment(t: &T, intent: Uuid) {
+    settle(t).await;
+    kit().fake.set(&chosen(intent, 1), "failed");
+    let mgr = payments_manager(t).await;
+    t.k.run_action(&mgr, "PaymentIntent", intent, "sync", Value::Null).await.expect("sync");
+    settle(t).await;
+}
+
+/// A Payments Manager of the store's workspace, at a screen.
+async fn payments_manager(t: &T) -> Ctx {
+    let email = format!("payments-{}@shop.test", Uuid::now_v7().simple());
+    let u = t.k.create_user(&t.ctx, &email, "Payments Manager", None, &["Payments Manager".to_string()], false).await.expect("a payments manager");
+    let c = t.k.load_ctx(t.ctx.tenant, u, None, "it".into()).await.expect("ctx");
+    screen(&t.k, &c).await
+}
+
+/// Who confirmed a payment before Payments: kept for the scenarios' signatures; Payments' stand-in and its managers
+/// confirm now (`pay`).
+async fn gateway(t: &T, _name: &str) -> Ctx {
+    t.ctx.clone()
 }
 
 struct T {
@@ -264,7 +381,7 @@ async fn scenario() {
             admin_email: "admin@shop.test".into(),
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
-            packages: vec!["commerce".into()],
+            packages: vec!["payments".into(), "commerce".into()],
             settings: Some(json!({"fiscal_year_start_month": 4})),
         })
         .await
@@ -341,6 +458,7 @@ async fn scenario() {
         }
         other => panic!("bad settings accepted: {other:?}"),
     }
+    let pk = payments_for(&t, cid, "INR").await;
     let settings = t
         .insert(
             "StoreSettings",
@@ -348,8 +466,8 @@ async fn scenario() {
                    "display_prices_with_tax": true, "warehouses": [{"warehouse": stores["id"]}], "fulfilment_warehouse": stores["id"],
                    "enforce_stock": true, "show_stock_quantity": true, "allow_guest_checkout": true, "default_customer_group": individual["id"],
                    "shipping_item": ship.to_string(), "allowed_countries": [{"country_code": " in ", "country_name": "India"}, {"country_code": "DE", "country_name": "Germany"}],
-                   "payment_methods": [{"gateway": "fakepay", "label": "Card", "expiry_minutes": 30},
-                                       {"gateway": "Cash on Delivery", "label": "Cash on delivery", "expiry_minutes": 0, "instructions": "Pay the courier."}],
+                   "payment_methods": [{"gateway": "fakepay", "label": "Card", "expiry_minutes": 30, "pay_account": pk.card},
+                                       {"gateway": "Cash on Delivery", "label": "Cash on delivery", "expiry_minutes": 0, "instructions": "Pay the courier.", "pay_account": pk.bank}],
                    "terms_url": "https://shop.example.com/terms", "store_url": "https://shop.example.com"}),
         )
         .await;
@@ -480,7 +598,7 @@ async fn scenario() {
         let admin = t.ctx.clone();
         async move {
             let role = format!("plugin:{name}");
-            for entity in ["PaymentRequest", "PaymentException"] {
+            for entity in ["OrderRefund"] {
                 let p = PermissionDef { entity: entity.into(), read: true, write: true, ..Default::default() };
                 k.set_role_permission(&admin, &role, &p).await.unwrap();
             }
@@ -649,10 +767,9 @@ async fn scenario() {
     let placed = t.checkout(None, &a, "order-a-0001", body_a.clone()).await.expect("checkout");
     let number_a = placed["order"]["number"].as_str().unwrap().to_string();
     let token_a = placed["order_token"].as_str().unwrap().to_string();
-    let pr_a: Uuid = placed["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(placed["payment_request"]["status"], json!("Initiated"));
-    assert_eq!(dec(&placed["payment_request"]["amount"]), n("1149.88"));
-    assert_eq!(placed["payment_request"]["currency"], json!("INR"));
+    let pr_a: Uuid = placed["payment"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(placed["payment"]["status"], json!("Open"));
+    assert_eq!(dec(&placed["payment"]["amount"]), n("1149.88"));
     assert_eq!(placed["order"]["payment_status"], json!("Pending"));
     assert_eq!(dec(&placed["order"]["totals"]["grand_total"]), n("1149.88"));
     assert_eq!(dec(&placed["order"]["shipping"]["amount"]), n("80"));
@@ -662,7 +779,8 @@ async fn scenario() {
     assert_eq!(again["order"]["number"], json!(number_a));
     assert_eq!(again["order_token"], json!(token_a));
     assert_eq!(t.count("SalesOrder", json!({"number": number_a})).await, 1);
-    assert_eq!(t.count("PaymentRequest", json!({"order_number": number_a})).await, 1);
+    let so_a_id = t.find_one("SalesOrder", json!({"number": number_a})).await["id"].clone();
+    assert_eq!(t.count("PaymentIntent", json!({"source_id": so_a_id})).await, 1, "one payment, asked once");
     let other_key = t.checkout(None, &a, "order-a-0002", body_a.clone()).await;
     assert!(matches!(other_key, Err(Error::Conflict(_))), "{other_key:?}");
     let frozen = t.cart(&a, "POST", "/cart/items", Some(json!({"item": "blue-mug"}))).await;
@@ -689,98 +807,23 @@ async fn scenario() {
     let (b, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
     assert_eq!(field_error(&t.cart(&b, "PUT", "/cart/coupon", Some(json!({"code": "MUG10"}))).await, "coupon_code"), "this coupon has been used up");
 
-    // ───────────── payment through the gateway's action ─────────────
-    let looked = t.ok(None, "GET", &format!("/payment-requests/{pr_a}"), &[("x-order-token", token_a.as_str())], None).await;
-    assert!(looked["payment_url"].is_null());
-    let bad_token = t.call(None, "GET", &format!("/payment-requests/{pr_a}"), &[("x-order-token", "AAAA")], None).await;
+    // ───────────── payment through Payments ─────────────
+    let looked = t.ok(None, "GET", &format!("/payments/{pr_a}"), &[("x-order-token", token_a.as_str())], None).await;
+    assert_eq!(looked["id"], json!(pr_a.to_string()));
+    let bad_token = t.call(None, "GET", &format!("/payments/{pr_a}"), &[("x-order-token", "AAAA")], None).await;
     assert!(matches!(bad_token, Err(Error::NotFound(_))));
-    t.k.run_action(
-        &fakepay,
-        "PaymentRequest",
-        pr_a,
-        "set_gateway_details",
-        json!({"payment_url": "https://pay.fakepay.test/c/123", "gateway_reference": "cs_123"}),
-    )
-    .await
-    .expect("gateway link");
-    let looked = t.ok(None, "GET", &format!("/payment-requests/{pr_a}"), &[("x-order-token", token_a.as_str())], None).await;
-    assert_eq!(looked["payment_url"], json!("https://pay.fakepay.test/c/123"));
-    let foreign = t.k.run_action(&otherpay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.88", "currency": "INR"})).await;
-    assert!(matches!(foreign, Err(Error::Forbidden(_))), "another gateway cannot settle it: {foreign:?}");
-    let short =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.00", "currency": "INR", "gateway_reference": "pi_1"})).await;
-    assert!(matches!(short, Err(Error::Invalid(ref m)) if m.contains("does not match")), "amount mismatch refused: {short:?}");
-    let usd = t.k.run_action(&fakepay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.88", "currency": "USD", "gateway_reference": "pi_1"})).await;
-    assert!(matches!(usd, Err(Error::Invalid(_))), "currency mismatch refused: {usd:?}");
-    let paid =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.88", "currency": "inr", "gateway_reference": "pi_1"}))
-            .await
-            .expect("paid");
-    assert_eq!(paid["status"], json!("Paid"));
-    assert_eq!(paid["replayed"], json!(false));
-    let pe_a: Uuid = paid["payment_entry"].as_str().unwrap().parse().unwrap();
-    let replay =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.88", "currency": "INR", "gateway_reference": "pi_1"}))
-            .await
-            .expect("replay");
-    assert_eq!(replay["replayed"], json!(true));
-    assert_eq!(replay["payment_entry"], json!(pe_a.to_string()));
-    assert_eq!(t.count("PaymentEntry", json!({"commerce_payment_request": pr_a.to_string()})).await, 1, "confirmed twice, booked once");
-    let double =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_a, "mark_paid", json!({"amount": "1149.88", "currency": "INR", "gateway_reference": "pi_2"})).await;
-    assert!(matches!(double, Err(Error::Conflict(_))), "a second, different payment is flagged: {double:?}");
-
-    // ───────────── money a gateway took and could not book ─────────────
-    let reported = json!({"gateway_reference": "pi_2", "amount": "1149.88", "currency": "INR", "reason": "it could not be booked: already paid"});
-    let as_admin = t.k.run_action(&t.ctx, "PaymentRequest", pr_a, "report_exception", reported.clone()).await;
-    assert!(matches!(as_admin, Err(Error::Forbidden(_))), "only a gateway reports one: {as_admin:?}");
-    let foreign = t.k.run_action(&otherpay, "PaymentRequest", pr_a, "report_exception", reported.clone()).await;
-    assert!(matches!(foreign, Err(Error::Forbidden(_))), "and only for its own requests: {foreign:?}");
-    let made = t.k.run_action(&fakepay, "PaymentRequest", pr_a, "report_exception", reported.clone()).await.expect("reported");
-    let again = t.k.run_action(&fakepay, "PaymentRequest", pr_a, "report_exception", reported.clone()).await.expect("reported again");
-    assert_eq!(made["exception"], again["exception"], "a repeated webhook is one exception");
-    let exception: Uuid = made["exception"].as_str().unwrap().parse().unwrap();
-    let x = t.get("PaymentException", exception).await;
-    assert_eq!((&x["status"], &x["gateway"], &x["gateway_reference"]), (&json!("Open"), &json!("fakepay"), &json!("pi_2")));
-    assert_eq!(dec(&x["amount"]), n("1149.88"));
-    let own_refund = t.k.run_action(&fakepay, "PaymentException", exception, "approve_refund", json!({})).await;
-    assert!(matches!(own_refund, Err(Error::Forbidden(_))), "a gateway never approves its own refund: {own_refund:?}");
-    let early = t.k.run_action(&fakepay, "PaymentException", exception, "refund_done", json!({"refund_reference": "re_1"})).await;
-    assert!(matches!(early, Err(Error::Conflict(_))), "nor reports one nobody approved: {early:?}");
-    let nameless = t.k.run_action(&t.ctx, "PaymentException", exception, "resolve", json!({"note": "  "})).await;
-    assert!(matches!(nameless, Err(Error::Validation(_))), "settling it another way needs saying how: {nameless:?}");
-    t.k.run_action(&t.ctx, "PaymentException", exception, "approve_refund", json!({})).await.expect("a person approves");
-    let approved = t.get("PaymentException", exception).await;
-    assert_eq!(approved["status"], json!("Refund Approved"));
-    assert_eq!(approved["approved_by"], json!(t.ctx.email));
-    let twice = t.k.run_action(&t.ctx, "PaymentException", exception, "approve_refund", json!({})).await;
-    assert!(twice.is_err(), "approved once");
-    let foreign = t.k.run_action(&otherpay, "PaymentException", exception, "refund_done", json!({"refund_reference": "re_1"})).await;
-    assert!(matches!(foreign, Err(Error::Forbidden(_))), "another gateway cannot report it: {foreign:?}");
-    t.k.run_action(&fakepay, "PaymentException", exception, "refund_failed", json!({"error": "card closed"})).await.expect("refused at the provider");
-    let failed = t.get("PaymentException", exception).await;
-    assert_eq!((&failed["status"], &failed["refund_error"]), (&json!("Refund Failed"), &json!("card closed")));
-    t.k.run_action(&t.ctx, "PaymentException", exception, "approve_refund", json!({})).await.expect("approved again");
-    assert!(t.get("PaymentException", exception).await["refund_error"].is_null());
-    t.k.run_action(&fakepay, "PaymentException", exception, "refund_done", json!({"refund_reference": "re_1"})).await.expect("refunded");
-    t.k.run_action(&fakepay, "PaymentException", exception, "refund_done", json!({"refund_reference": "re_1"})).await.expect("told twice, one refund");
-    let refunded = t.get("PaymentException", exception).await;
-    assert_eq!((&refunded["status"], &refunded["refund_reference"]), (&json!("Refunded"), &json!("re_1")));
-    let closed = t.k.run_action(&t.ctx, "PaymentException", exception, "approve_refund", json!({})).await;
-    assert!(closed.is_err(), "refunded, nothing is left to approve");
-    let other =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_a, "report_exception", json!({"gateway_reference": "pi_3", "reason": "paid twice"}))
-            .await
-            .expect("reported");
-    let other: Uuid = other["exception"].as_str().unwrap().parse().unwrap();
-    t.k.run_action(&t.ctx, "PaymentException", other, "resolve", json!({"note": "Refunded from the Stripe dashboard on 3 May"})).await.expect("settled");
-    let settled = t.get("PaymentException", other).await;
-    assert_eq!((&settled["status"], settled["amount"].is_null()), (&json!("Resolved"), true));
+    let intent = t.get("PaymentIntent", pr_a).await;
+    assert_eq!(
+        (intent["source_entity"].clone(), intent["source_id"].clone(), intent["purpose"].clone(), intent["requested_by_app"].clone()),
+        (json!("SalesOrder"), so_a["id"].clone(), json!("order"), json!("commerce"))
+    );
+    pay(&t, &fakepay, pr_a, n("1149.88"), "pi_1").await;
+    let pe_a = uid(&t.find_one("PaymentEntry", json!({"payments_source_id": so_a["id"]})).await);
     let pe = t.get("PaymentEntry", pe_a).await;
     assert_eq!(pe["docstatus"], json!(1));
     assert_eq!(dec(&pe["paid_amount"]), n("1149.88"));
     assert_eq!(dec(&pe["unallocated_amount"]), n("1149.88"), "an advance on the order");
-    assert_eq!(pe["commerce_sales_order"], so_a["id"]);
+    assert_eq!(pe["payments_source_id"], so_a["id"]);
     assert_eq!(t.get("SalesOrder", uid(&so_a)).await["commerce_payment_status"], json!("Paid"));
     let cancel_paid = t.k.cancel(&t.ctx, "SalesOrder", uid(&so_a), None).await;
     assert!(matches!(cancel_paid, Err(Error::Invalid(ref m)) if m.contains("paid")), "{cancel_paid:?}");
@@ -816,7 +859,7 @@ async fn scenario() {
     let placed_c = t.checkout(None, &c, "order-c-0001", json!({"payment_method": "Cash on Delivery", "accept_terms": true})).await.expect("guest checkout");
     let raw = placed_c.to_string();
     assert!(!raw.contains("Secret Lane") && !raw.contains("Priya Nair"), "nothing of the existing customer leaks: {raw}");
-    assert_eq!(placed_c["payment_request"]["instructions"], json!("Pay the courier."));
+    assert_eq!(placed_c["payment"]["instructions"], json!("Pay the courier."));
     let so_c = t.find_one("SalesOrder", json!({"number": placed_c["order"]["number"]})).await;
     assert_ne!(so_c["customer"], priya["id"], "not attached to the existing customer");
     let guest_c = t.get("Customer", so_c["customer"].as_str().unwrap().parse().unwrap()).await;
@@ -881,28 +924,22 @@ async fn scenario() {
     let (e, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 3}])).await;
     t.cart_ok(&e, "PUT", "/cart/details", Some(details("late@example.com", "Late Payer", "IN"))).await;
     let placed_e = t.checkout(None, &e, "order-e-0001", json!({"payment_method": "fakepay", "accept_terms": true})).await.expect("checkout e");
-    let pr_e: Uuid = placed_e["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    assert!(placed_e["payment_request"]["expires_at"].is_string());
+    let pr_e: Uuid = placed_e["payment"]["id"].as_str().unwrap().parse().unwrap();
+    assert!(placed_e["payment"]["expires_at"].is_string());
     let before = t.available("blue-mug").await;
-    t.sql(&format!("update e_payment_request set expires_at = now() - interval '1 minute' where id = '{pr_e}'")).await;
-    let late = t.k.run_action(&fakepay, "PaymentRequest", pr_e, "mark_paid", json!({"amount": placed_e["payment_request"]["amount"], "currency": "INR"})).await;
-    assert!(matches!(late, Err(Error::Invalid(ref m)) if m.contains("expired")), "{late:?}");
-    ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("upkeep");
-    assert_eq!(t.get("PaymentRequest", pr_e).await["status"], json!("Expired"));
+    expire_payment(&t, pr_e).await;
+    assert_eq!(t.get("PaymentIntent", pr_e).await["status"], json!("Expired"));
     let so_e = t.find_one("SalesOrder", json!({"number": placed_e["order"]["number"]})).await;
     assert_eq!(so_e["docstatus"], json!(2), "the unpaid order is cancelled");
     assert_eq!((so_e["status"].clone(), so_e["commerce_payment_status"].clone()), (json!("Cancelled"), json!("Expired")));
     assert_eq!(t.available("blue-mug").await, before + n("3"), "its reservation is released");
-    let still_expired =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_e, "mark_paid", json!({"amount": placed_e["payment_request"]["amount"], "currency": "INR"})).await;
-    assert!(matches!(still_expired, Err(Error::Invalid(_))));
 
     // ───────────── a failed payment, paid again by another method ─────────────
     let (f, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
     t.cart_ok(&f, "PUT", "/cart/details", Some(details("retry@example.com", "Retry", "IN"))).await;
     let placed_f = t.checkout(None, &f, "order-f-0001", json!({"payment_method": "fakepay", "accept_terms": true})).await.expect("checkout f");
-    let pr_f: Uuid = placed_f["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    t.k.run_action(&fakepay, "PaymentRequest", pr_f, "mark_failed", json!({"reason": "card declined"})).await.expect("failed");
+    let pr_f: Uuid = placed_f["payment"]["id"].as_str().unwrap().parse().unwrap();
+    fail_payment(&t, pr_f).await;
     let number_f = placed_f["order"]["number"].as_str().unwrap().to_string();
     let token_f = placed_f["order_token"].as_str().unwrap().to_string();
     let lookup = t.ok(None, "POST", "/orders/lookup", &[], Some(json!({"number": number_f, "email": "retry@example.com", "token": token_f}))).await;
@@ -916,28 +953,13 @@ async fn scenario() {
             Some(json!({"number": number_f, "email": "retry@example.com", "token": token_f, "payment_method": "Cash on Delivery"})),
         )
         .await;
-    assert_eq!(retry["payment_request"]["status"], json!("Initiated"));
-    assert_eq!(retry["payment_request"]["gateway"], json!("Cash on Delivery"));
+    assert_eq!(retry["payment"]["status"], json!("Awaiting Payer"), "a manual account waits for the payer");
+    assert_eq!(retry["payment"]["method"], json!("Cash on delivery"));
     let so_f = t.find_one("SalesOrder", json!({"number": number_f})).await;
     assert_eq!(so_f["commerce_payment_status"], json!("Pending"));
-    // Staff record the cash when the courier hands it over.
-    let pr_cod: Uuid = retry["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    let plugin_cod =
-        t.k.run_action(&fakepay, "PaymentRequest", pr_cod, "mark_paid", json!({"amount": retry["payment_request"]["amount"], "currency": "INR"})).await;
-    assert!(matches!(plugin_cod, Err(Error::Forbidden(_))), "plugins never settle cash on delivery");
-    // From the request's page: the dialog asks for what Mark Paid reads, its currency the request's
-    // own currency record.
-    let asks = |name: &str| -> Vec<String> {
-        let actions = &t.ctx.schema.entity("PaymentRequest").unwrap().def.actions;
-        actions.iter().find(|a| a.name == name).unwrap().params.iter().map(|p| p.name.clone()).collect()
-    };
-    assert_eq!(asks("mark_paid"), ["amount", "currency", "gateway_reference"]);
-    assert_eq!(asks("mark_failed"), ["reason", "gateway_reference"]);
-    assert_eq!(asks("set_gateway_details"), ["payment_url", "gateway_reference"]);
-    let cod_currency = t.get("PaymentRequest", pr_cod).await["currency"].clone();
-    t.k.run_action(&t.ctx, "PaymentRequest", pr_cod, "mark_paid", json!({"amount": retry["payment_request"]["amount"], "currency": cod_currency}))
-        .await
-        .expect("cash");
+    // Payments' staff record the cash when the courier hands it over.
+    let pr_cod: Uuid = retry["payment"]["id"].as_str().unwrap().parse().unwrap();
+    pay(&t, &t.ctx, pr_cod, Decimal::ZERO, "courier-1").await;
     assert_eq!(t.get("SalesOrder", uid(&so_f)).await["commerce_payment_status"], json!("Paid"));
 
     // ───────────── reviews: visible once approved ─────────────
@@ -1123,11 +1145,21 @@ struct Placed {
     total: Decimal,
 }
 
-/// A gateway (or a person) confirms a payment request.
-async fn pay(t: &T, who: &Ctx, request: Uuid, total: Decimal, reference: &str) {
-    t.k.run_action(who, "PaymentRequest", request, "mark_paid", json!({"amount": total.to_string(), "currency": "INR", "gateway_reference": reference}))
-        .await
-        .expect("paid");
+/// The payer pays payment `intent` (a PaymentIntent): on the stand-in provider for a card account, or recorded as
+/// received by a Payments Manager at a screen on the manual account; then Payments' jobs and events run (Commerce's
+/// sink follows). `_who` and `_total` are what the old gateway confirmation named.
+async fn pay(t: &T, _who: &Ctx, intent: Uuid, _total: Decimal, reference: &str) {
+    settle(t).await;
+    let pk = kit();
+    let pi = t.get("PaymentIntent", intent).await;
+    let mgr = payments_manager(t).await;
+    if pi["account"] == json!(pk.bank.to_string()) {
+        t.k.run_action(&mgr, "PaymentIntent", intent, "mark_received", json!({"amount": pi["amount"], "reference": reference})).await.expect("received");
+    } else {
+        pk.fake.pay(&chosen(intent, 1));
+        t.k.run_action(&mgr, "PaymentIntent", intent, "sync", Value::Null).await.expect("sync");
+    }
+    settle(t).await;
 }
 
 /// A guest's order through the storefront, as a browser would place it.
@@ -1141,7 +1173,7 @@ async fn place(t: &T, items: Value, email: &str, method: &str, key: &str) -> Pla
         so,
         number,
         token: done["order_token"].as_str().unwrap().to_string(),
-        request: done["payment_request"]["id"].as_str().map(|r| r.parse().unwrap()),
+        request: done["payment"]["id"].as_str().map(|r| r.parse().unwrap()),
         total: dec(&done["order"]["totals"]["rounded_total"]),
     }
 }
@@ -1182,7 +1214,7 @@ async fn shop_on(k: Arc<Kernel>, slug: &str, packages: &[&str], settings: Value)
             admin_email: "admin@shop.test".into(),
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
-            packages: packages.iter().map(|p| p.to_string()).collect(),
+            packages: std::iter::once("payments").chain(packages.iter().copied()).map(str::to_string).collect(),
             settings: Some(settings),
         })
         .await
@@ -1228,13 +1260,15 @@ async fn shop_on(k: Arc<Kernel>, slug: &str, packages: &[&str], settings: Value)
         )
         .await;
     t.submit("StockEntry", uid(&opening)).await;
+    let pk = payments_for(&t, cid, "INR").await;
     t.insert(
         "StoreSettings",
         json!({"store_name": "Refund Shop", "company": cid.to_string(), "currency": inr["id"], "price_list": selling["id"], "tax_template": sid(&vat),
                "warehouses": [{"warehouse": stores["id"]}], "fulfilment_warehouse": stores["id"], "enforce_stock": true, "show_stock_quantity": true,
                "allow_guest_checkout": true, "shipping_item": ship.to_string(), "allowed_countries": [{"country_code": "IN", "country_name": "India"}],
-               "payment_methods": [{"gateway": "fakepay", "label": "Card", "expiry_minutes": 30},
-                                   {"gateway": "Cash on Delivery", "label": "Cash on delivery", "expiry_minutes": 0}],
+               "payment_methods": [{"gateway": "fakepay", "label": "Card", "expiry_minutes": 30, "pay_account": pk.card},
+                                   {"gateway": "Cash on Delivery", "label": "Cash on delivery", "expiry_minutes": 0, "pay_account": pk.bank},
+                                   {"gateway": "heldpay", "label": "Card, taken at shipment", "expiry_minutes": 30, "pay_account": pk.held, "capture_on_shipment": true}],
                "store_url": "https://shop.example.com"}),
     )
     .await;
@@ -1480,7 +1514,7 @@ async fn gift_cards() {
         .expect("checkout");
     let total = dec(&done["order"]["totals"]["rounded_total"]);
     assert_eq!(total, n("531"), "(400 + 50) at 18%");
-    assert_eq!((dec(&done["payment_request"]["amount"]), done["order"]["payment_status"].clone()), (n("31"), json!("Pending")), "the card took 500");
+    assert_eq!((dec(&done["payment"]["amount"]), done["order"]["payment_status"].clone()), (n("31"), json!("Pending")), "the card took 500");
     // Held for the order, not taken: nothing is invoiced before the rest is paid.
     let held = t.get("StoredValueAccount", uid(&account)).await;
     assert_eq!((dec(&held["balance"]), dec(&held["held"])), (n("500"), n("500")), "the card's value is set aside for the order");
@@ -1488,8 +1522,8 @@ async fn gift_cards() {
     assert_eq!(t.count("SalesInvoice", json!({"items.sales_order": so_id.to_string()})).await, 0, "no invoice before it is fully paid");
     let so = t.get("SalesOrder", so_id).await;
     assert_eq!((dec(&so["commerce_card_held"]), dec(&so["commerce_paid_by_card"])), (n("500"), n("0")));
-    let rest_request: Uuid = done["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    assert!(t.get("PaymentRequest", rest_request).await["expires_at"].is_string(), "the rest is asked for within the hold");
+    let rest_request: Uuid = done["payment"]["id"].as_str().unwrap().parse().unwrap();
+    assert!(t.get("PaymentIntent", rest_request).await["expires_at"].is_string(), "the rest is asked for within the hold");
     pay(&t, &t.ctx, rest_request, n("31"), "fp_rest_1").await;
     let account_now = t.get("StoredValueAccount", uid(&account)).await;
     assert_eq!((dec(&account_now["balance"]), dec(&account_now["held"])), (n("0"), n("0")), "paid: the invoice took the card's value");
@@ -1527,7 +1561,7 @@ async fn gift_cards() {
             }
             let done = t.checkout(None, &cart, key, body).await.expect("checkout");
             let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
-            (so, done["payment_request"]["id"].as_str().and_then(|r| r.parse::<Uuid>().ok()))
+            (so, done["payment"]["id"].as_str().and_then(|r| r.parse::<Uuid>().ok()))
         }
     };
     let card = || async { t.get("StoredValueAccount", uid(&account)).await };
@@ -1535,9 +1569,9 @@ async fn gift_cards() {
     // ───────────── part held, the rest never paid: the card is let go, the order cancels ─────────────
     let (late, request) = with_card("logo-tee", "late@example.com", "gift-late-0001", Some("fakepay")).await;
     assert_eq!((dec(&card().await["held"]), dec(&card().await["balance"])), (n("472"), n("472")));
-    t.sql(&format!("update e_payment_request set expires_at = now() - interval '1 minute' where id = '{}'", request.unwrap())).await;
+    expire_payment(&t, request.unwrap()).await;
     ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("upkeep");
-    assert_eq!(t.get("PaymentRequest", request.unwrap()).await["status"], json!("Expired"));
+    assert_eq!(t.get("PaymentIntent", request.unwrap()).await["status"], json!("Expired"));
     assert_eq!(t.get("SalesOrder", late).await["docstatus"], json!(2), "cancelled by the upkeep: nothing was invoiced, so nothing stops it");
     assert_eq!((dec(&card().await["held"]), dec(&card().await["balance"])), (n("0"), n("472")), "the card's value is free again");
     assert_eq!(dec(&t.get("SalesOrder", late).await["commerce_card_held"]), n("0"));
@@ -1673,7 +1707,7 @@ async fn refunds() {
         let (k, admin) = (t.k.clone(), t.ctx.clone());
         async move {
             let role = format!("plugin:{name}");
-            for entity in ["PaymentRequest", "PaymentException", "OrderRefund"] {
+            for entity in ["OrderRefund"] {
                 let p = PermissionDef { entity: entity.into(), read: true, write: true, ..Default::default() };
                 k.set_role_permission(&admin, &role, &p).await.unwrap();
             }
@@ -1876,7 +1910,7 @@ async fn refunds() {
     assert_eq!(outstanding(&t, uid(&credit)).await, Decimal::ZERO, "what the credit note owed the shopper has been paid back");
     let entry = t.get("JournalEntry", done["journal_entry"].as_str().unwrap().parse().unwrap()).await;
     assert_eq!((entry["docstatus"].clone(), dec(&entry["total_debit"])), (json!(1), n("354")));
-    assert_eq!(dec(&t.get("PaymentRequest", b.request.unwrap()).await["refunded_amount"]), n("354"));
+    assert_eq!(dec(&t.get("PaymentIntent", b.request.unwrap()).await["refunded_amount"]), n("354"));
     let so_after = t.get("SalesOrder", b.so).await;
     assert_eq!(
         (so_after["commerce_payment_status"].clone(), so_after["status"].clone()),
@@ -1927,7 +1961,7 @@ async fn refunds() {
     assert_eq!((back_on("Blue Mug"), back_on("Logo Tee")), (Some(n("2")), Some(n("0"))), "both mugs came back on the note that sent them, the tee did not");
     let so_end = t.get("SalesOrder", b.so).await;
     assert_eq!(so_end["commerce_payment_status"], json!("Refunded"), "1121 paid, 1121 sent back");
-    assert_eq!(dec(&t.get("PaymentRequest", b.request.unwrap()).await["refunded_amount"]), n("1121"));
+    assert_eq!(dec(&t.get("PaymentIntent", b.request.unwrap()).await["refunded_amount"]), n("1121"));
 
     // ───────────── an order cancelled before it shipped: the payment goes back whole ─────────────
     let c = place(&t, json!([{"item": "blue-mug", "qty": 1}]), "ravi@example.com", "fakepay", "refund-c-0001").await;
@@ -1960,7 +1994,7 @@ async fn refunds() {
     let so_c = t.get("SalesOrder", c.so).await;
     assert_eq!((so_c["docstatus"].clone(), so_c["status"].clone(), so_c["commerce_payment_status"].clone()), (json!(2), json!("Cancelled"), json!("Refunded")));
     assert_eq!(
-        t.get("PaymentEntry", t.get("PaymentRequest", c.request.unwrap()).await["payment_entry"].as_str().unwrap().parse().unwrap()).await["docstatus"],
+        t.get("PaymentEntry", t.get("PaymentIntent", c.request.unwrap()).await["payment_entry"].as_str().unwrap().parse().unwrap()).await["docstatus"],
         json!(2),
         "the payment was reversed in the books"
     );
@@ -1981,9 +2015,8 @@ async fn refunds() {
         )
         .await;
     assert!(unpaid.is_err(), "no money came in, so none goes back: {unpaid:?}");
-    t.k.run_action(&manager, "PaymentRequest", d_.request.unwrap(), "mark_paid", json!({"amount": d_.total.to_string(), "currency": "INR"}))
-        .await
-        .expect("the courier handed the cash over");
+    // The courier handed the cash over.
+    pay(&t, &manager, d_.request.unwrap(), d_.total, "d-1").await;
     assert_eq!(t.get("SalesOrder", d_.so).await["commerce_payment_status"], json!("Paid"));
     let hand = t.k.insert(&manager, "OrderRefund", obj(json!({"sales_order": d_.so.to_string(), "kind": "Return", "reason": reason["id"], "lines": [{"sales_order_line": d_line, "qty": "1"}], "notify_customer": false}))).await;
     let hand = hand.unwrap_or_else(|e| panic!("a return of an order paid in cash: {e:?}"));
@@ -2232,7 +2265,7 @@ async fn subscriptions() {
     t.insert("WebsiteItem", json!({"item": club.to_string(), "published": true, "csub_plan": plan.to_string()})).await;
     let fakepay = {
         let role = "plugin:fakepay".to_string();
-        for entity in ["PaymentRequest", "PaymentException", "OrderRefund"] {
+        for entity in ["OrderRefund"] {
             let p = PermissionDef { entity: entity.into(), read: true, write: true, ..Default::default() };
             t.k.set_role_permission(&t.ctx, &role, &p).await.unwrap();
         }
@@ -2248,7 +2281,7 @@ async fn subscriptions() {
     let (cart, _) = t.new_cart(Some(&mira), json!([{"item": "coffee-club", "qty": "1"}])).await;
     t.ok(Some(&mira), "PUT", "/cart/details", &[("x-cart-token", cart.as_str())], Some(details("mira@example.com", "Mira Shah", "IN"))).await;
     let done = t.checkout(Some(&mira), &cart, "sub-order-0001", json!({"payment_method": "fakepay", "accept_terms": true})).await.expect("checkout");
-    let request: Uuid = done["payment_request"]["id"].as_str().unwrap().parse().unwrap();
+    let request: Uuid = done["payment"]["id"].as_str().unwrap().parse().unwrap();
     pay(&t, &fakepay, request, dec(&done["order"]["totals"]["rounded_total"]), "pi_order").await;
     let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
     let sub = t.get("Subscription", uid(&t.find_one("Subscription", json!({"csub_sales_order": so.to_string()})).await)).await;
@@ -2264,7 +2297,7 @@ async fn subscriptions() {
     t.k.update(&t.ctx, "Subscription", sub_id, obj(json!({"start_date": today.to_string()})), None).await.expect("billing from today");
     t.k.run_action(&t.ctx, "Subscription", sub_id, "generate_invoices", json!({})).await.expect("renewal invoiced");
     let invoice = t.get("SalesInvoice", uid(&t.find_one("SalesInvoice", json!({"fin_subscription": sub_id.to_string()})).await)).await;
-    let renewal = t.get("PaymentRequest", uid(&t.find_one("PaymentRequest", json!({"sales_invoice": sid(&invoice)})).await)).await;
+    let renewal = t.get("PaymentIntent", uid(&t.find_one("PaymentRequest", json!({"sales_invoice": sid(&invoice)})).await)).await;
     assert_eq!(
         (renewal["gateway"].clone(), dec(&renewal["amount"]), renewal["payer_email"].clone(), renewal["status"].clone()),
         (json!("fakepay"), dec(&invoice["outstanding_amount"]), json!("mira@example.com"), json!("Initiated"))
@@ -2277,7 +2310,7 @@ async fn subscriptions() {
         (sub["number"].clone(), json!("Coffee Monthly"), json!(true))
     );
     assert_eq!(mine["to_pay"][0]["invoice"], invoice["number"]);
-    assert_eq!(mine["to_pay"][0]["payment_request"]["id"], json!(sid(&renewal)));
+    assert_eq!(mine["to_pay"][0]["payment"]["id"], json!(sid(&renewal)));
     // Asking to pay it the same way gives the same request.
     let again = t
         .ok(
@@ -2288,7 +2321,7 @@ async fn subscriptions() {
             Some(json!({"invoice": invoice["number"], "payment_method": "fakepay"})),
         )
         .await;
-    assert_eq!(again["payment_request"]["id"], json!(sid(&renewal)));
+    assert_eq!(again["payment"]["id"], json!(sid(&renewal)));
     let total = dec(&renewal["amount"]);
     pay(&t, &fakepay, uid(&renewal), total, "pi_renewal").await;
     let paid = t.get("SalesInvoice", uid(&invoice)).await;
@@ -2321,7 +2354,7 @@ async fn subscriptions() {
     let done = t.get("OrderRefund", refund).await;
     assert_eq!((done["status"].clone(), done["booked"].clone()), (json!("Refunded"), json!(true)), "{}", done["booking_error"]);
     assert!(!done["journal_entry"].is_null(), "the money out is in the books");
-    assert_eq!(dec(&t.get("PaymentRequest", uid(&renewal)).await["refunded_amount"]), n("100"));
+    assert_eq!(dec(&t.get("PaymentIntent", uid(&renewal)).await["refunded_amount"]), n("100"));
     assert_eq!(events(&t, "commerce.payment_refunded").await.len(), 1);
 
     // ───────────── the customer cancels: it runs to the end of the month paid for ─────────────
@@ -2345,14 +2378,6 @@ fn sid(doc: &Doc) -> String {
 
 // ───────────────────────────── what Commerce offers other apps ─────────────────────────────
 
-#[test]
-fn payment_operations_end_to_end() {
-    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
-    rt.block_on(async { tokio::spawn(payment_operations()).await.unwrap() });
-}
-
-/// A person of the workspace holding `roles`.
 async fn person(t: &T, email: &str, roles: &[&str]) -> Ctx {
     let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
     let u = t.k.create_user(&t.ctx, email, email, None, &roles, false).await.unwrap();
@@ -2367,121 +2392,6 @@ fn returns(output: &Value) -> Vec<String> {
 }
 
 /// An action one package adds to another's entity is the adding package's: Commerce's, at Commerce's version.
-const ASK: &str = "commerce.sales_invoice.request_payment";
-
-/// Commerce's payments as other apps (Bookings' deposits, LMS's courses) use them: operations through the platform's
-/// gate, each once per key, in the invoice's currency, checked against what the caller may do.
-async fn payment_operations() {
-    let Shop { t, cid, mug, .. } = small_shop("payops").await;
-    let clerk = person(&t, "clerk@shop.test", &["Sales Manager"]).await;
-    let web = person(&t, "web@shop.test", &["Website Manager"]).await;
-    let customer = t.insert("Customer", json!({"customer_name": "Asha Rao", "email": GUEST})).await;
-    let draft = t
-        .insert(
-            "SalesInvoice",
-            json!({"company": cid.to_string(), "customer": sid(&customer), "items": [{"item": mug.to_string(), "qty": "4", "rate": "250"}]}),
-        )
-        .await;
-    let invoice = t.submit("SalesInvoice", uid(&draft)).await;
-    let owed = dec(&invoice["outstanding_amount"]);
-    assert!(owed > n("400"), "{owed}");
-    let asked = || t.count("PaymentRequest", json!({"sales_invoice": sid(&invoice)}));
-    let ask = |params: Value, key: &str| ferrum_kernel::capability::Invocation::new(ASK, json!({"id": sid(&invoice), "params": params})).key(key);
-
-    // ───────────── offered in the catalog, with its contract ─────────────
-    let commerce = t.k.registry.catalog().package("commerce").unwrap().manifest.version.clone();
-    let catalog = t.k.catalog(&clerk);
-    let c = catalog.iter().find(|c| c.id == ASK).expect("request_payment is in the catalog");
-    assert_eq!((c.owner.as_str(), c.version.as_str()), ("commerce", commerce.as_str()), "the package that added it, at its version");
-    assert_eq!(c.permissions, vec!["SalesInvoice:write".to_string()]);
-    assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("transactional_action"));
-    assert_eq!(c.input["properties"]["params"]["required"], json!(["gateway"]));
-    assert_eq!(returns(&c.output), ["amount", "currency", "expires_at", "payment_request", "payment_url"]);
-    assert!(c.completion.contains("submitted payment request"), "{}", c.completion);
-
-    // ───────────── a part of the invoice, asked for once ─────────────
-    let first = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay", "amount": "400", "payer_email": GUEST}), "deposit:1")).await.expect("asked for");
-    assert!(!first.repeated);
-    let pr = t.get("PaymentRequest", first.result["payment_request"].as_str().unwrap().parse().unwrap()).await;
-    assert_eq!(
-        (pr["docstatus"].clone(), pr["status"].clone(), dec(&pr["amount"]), pr["gateway"].clone(), pr["payer_email"].clone()),
-        (json!(1), json!("Initiated"), n("400"), json!("fakepay"), json!(GUEST))
-    );
-    assert_eq!(pr["currency"], invoice["currency"], "in the invoice's currency");
-    assert_eq!((dec(&first.result["amount"]), first.result["currency"].clone()), (n("400"), json!("INR")));
-    assert_eq!(first.result["expires_at"], pr["expires_at"]);
-    assert!(!pr["expires_at"].is_null(), "fakepay's requests lapse after 30 minutes");
-    // The answer was lost on its way back, so the caller asks again with the same key: it is told what was done.
-    let again = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay", "amount": "400", "payer_email": GUEST}), "deposit:1")).await.expect("answered");
-    assert!(again.repeated);
-    assert_eq!(again.result, first.result);
-    assert_eq!(asked().await, 1, "one request, however often it is asked");
-    let other = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay", "amount": "500", "payer_email": GUEST}), "deposit:1")).await;
-    assert_eq!(other.as_ref().map_err(Error::code).unwrap_err(), "input_changed", "another amount is another request: {other:?}");
-
-    // ───────────── more than is left to ask: refused, nothing kept, not even the key ─────────────
-    let left = owed - n("400");
-    let over = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay", "amount": (left + n("1")).to_string()}), "deposit:2")).await;
-    assert_eq!(over.as_ref().map_err(Error::code).unwrap_err(), "invalid", "{over:?}");
-    assert_eq!(asked().await, 1);
-    // Without an amount: the rest of what is owed, beside what is already asked for.
-    let rest = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay"}), "deposit:2")).await.expect("the rest asked for");
-    assert!(!rest.repeated, "the refused call kept no receipt");
-    assert_eq!(dec(&rest.result["amount"]), left);
-    assert_eq!(asked().await, 2);
-    let more = t.k.invoke(&clerk, ask(json!({"gateway": "fakepay", "amount": "1"}), "deposit:3")).await;
-    assert_eq!(more.as_ref().map_err(Error::code).unwrap_err(), "invalid", "all of it is asked for already: {more:?}");
-    let nowhere = t.k.invoke(&clerk, ask(json!({"gateway": "nopay"}), "deposit:4")).await;
-    assert_eq!(field_error(&nowhere.map(|r| r.result), "gateway"), "is not one of the store's payment methods");
-    assert_eq!(asked().await, 2);
-
-    // ───────────── who may ask ─────────────
-    let reader = t.k.invoke(&web, ask(json!({"gateway": "fakepay", "amount": "1"}), "deposit:5")).await;
-    assert_eq!(reader.as_ref().map_err(Error::code).unwrap_err(), "forbidden", "reading invoices is not enough: {reader:?}");
-    assert_eq!(asked().await, 2);
-
-    // ───────────── refund: offered in the catalog, with its contract ─────────────
-    const REFUND: &str = "commerce.payment_request.refund";
-    let c = catalog.iter().find(|c| c.id == REFUND).expect("refund is in the catalog");
-    assert_eq!((c.owner.as_str(), c.version.as_str()), ("commerce", commerce.as_str()));
-    assert_eq!(c.permissions, vec!["PaymentRequest:write".to_string()]);
-    assert_eq!(c.input["properties"]["params"]["required"], json!(["amount", "note"]));
-    assert_eq!(returns(&c.output), ["amount", "refund"]);
-    assert!(c.completion.contains("approves"), "{}", c.completion);
-
-    // ───────────── a paid request's money asked back, once ─────────────
-    let paid: Uuid = first.result["payment_request"].as_str().unwrap().parse().unwrap();
-    let unpaid: Uuid = rest.result["payment_request"].as_str().unwrap().parse().unwrap();
-    let fakepay = gateway(&t, "fakepay").await;
-    pay(&t, &fakepay, paid, n("400"), "pi_deposit").await;
-    let refunds = |pr: Uuid| t.count("OrderRefund", json!({"payment_request": pr.to_string()}));
-    let back =
-        |pr: Uuid, params: Value, key: &str| ferrum_kernel::capability::Invocation::new(REFUND, json!({"id": pr.to_string(), "params": params})).key(key);
-    let one = t.k.invoke(&clerk, back(paid, json!({"amount": "150", "note": "Cancelled in time"}), "deposit-refund:1")).await.expect("asked for");
-    let refund = t.get("OrderRefund", one.result["refund"].as_str().unwrap().parse().unwrap()).await;
-    assert_eq!(
-        (refund["status"].clone(), refund["kind"].clone(), dec(&refund["amount"]), refund["payment_request"].clone(), refund["requested_by"].clone()),
-        (json!("Requested"), json!("Payment"), n("150"), json!(paid.to_string()), json!("clerk@shop.test"))
-    );
-    assert_eq!(dec(&one.result["amount"]), n("150"));
-    let again = t.k.invoke(&clerk, back(paid, json!({"amount": "150", "note": "Cancelled in time"}), "deposit-refund:1")).await.expect("answered");
-    assert!(again.repeated);
-    assert_eq!(again.result, one.result);
-    assert_eq!(refunds(paid).await, 1, "one refund, however often it is asked");
-    let too_much = t.k.invoke(&clerk, back(paid, json!({"amount": "300", "note": "The rest and more"}), "deposit-refund:2")).await;
-    assert_eq!(too_much.as_ref().map_err(Error::code).unwrap_err(), "invalid", "250 is left of 400: {too_much:?}");
-    assert_eq!(refunds(paid).await, 1);
-
-    // ───────────── refused: an unpaid request, and one who only reads requests ─────────────
-    let nothing = t.k.invoke(&clerk, back(unpaid, json!({"amount": "10", "note": "Not paid yet"}), "deposit-refund:3")).await;
-    assert_eq!(nothing.as_ref().map_err(Error::code).unwrap_err(), "invalid", "{nothing:?}");
-    assert_eq!(refunds(unpaid).await, 0);
-    let reader = person(&t, "sales@shop.test", &["Sales User"]).await;
-    let refused = t.k.invoke(&reader, back(paid, json!({"amount": "10", "note": "Goodwill"}), "deposit-refund:4")).await;
-    assert_eq!(refused.as_ref().map_err(Error::code).unwrap_err(), "forbidden", "{refused:?}");
-    assert_eq!(refunds(paid).await, 1);
-}
-
 #[test]
 fn order_edits_end_to_end() {
     let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
@@ -2525,9 +2435,9 @@ async fn order_edits() {
     }
     let done = edit(a.so, json!({"changes": [{"line": 1, "qty": "1"}]})).await.expect("edited");
     assert_eq!((dec(&done["total"]), dec(&done["difference"])), (n("354"), n("-295")));
-    assert_eq!(t.get("PaymentRequest", a.request.unwrap()).await["status"], json!("Cancelled"), "the request for the old total is closed");
-    let request = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
-    assert_eq!(dec(&t.get("PaymentRequest", request).await["amount"]), n("354"));
+    assert_eq!(t.get("PaymentIntent", a.request.unwrap()).await["status"], json!("Cancelled"), "the request for the old total is closed");
+    let request = uid(&t.find_one("PaymentIntent", json!({"source_id": a.so.to_string(), "status": "Open"})).await);
+    assert_eq!(dec(&t.get("PaymentIntent", request).await["amount"]), n("354"));
     let told = mails(&t, "edit@example.com").await;
     assert!(told.iter().any(|(s, h)| s.contains("was changed") && h.contains("354")), "{told:?}");
     assert_eq!(t.available("blue-mug").await, n("9"), "the mug taken off is free again");
@@ -2536,8 +2446,8 @@ async fn order_edits() {
     // ───────────── paid, then more: asked for the difference through the same method ─────────────
     let more = edit(a.so, json!({"changes": [{"item": tee.to_string(), "qty": 1}]})).await.expect("added");
     assert_eq!((dec(&more["total"]), dec(&more["difference"])), (n("826"), n("472")), "(250 + 400 + 50) at 18%");
-    let again = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
-    assert_eq!((dec(&t.get("PaymentRequest", again).await["amount"]), t.get("PaymentRequest", again).await["gateway"].clone()), (n("472"), json!("fakepay")));
+    let again = uid(&t.find_one("PaymentIntent", json!({"source_id": a.so.to_string(), "status": "Open"})).await);
+    assert_eq!((dec(&t.get("PaymentIntent", again).await["amount"]), t.get("PaymentIntent", again).await["gateway"].clone()), (n("472"), json!("fakepay")));
     assert_eq!(dec(&t.get("SalesOrder", a.so).await["commerce_amount_owed"]), n("0"), "asked for, so not left owing");
     pay(&t, &t.ctx, again, n("472"), "fp_edit_2").await;
     assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Paid"));
@@ -2886,7 +2796,7 @@ async fn shopper_mails() {
 
     // ───────────── placed, failed (with a way to try again), paid ─────────────
     let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), "mails@example.com", "fakepay", "mails-a-0001").await;
-    t.k.run_action(&fakepay, "PaymentRequest", a.request.unwrap(), "mark_failed", json!({"reason": "the card was declined"})).await.expect("failed");
+    fail_payment(&t, a.request.unwrap()).await;
     let all = subjects("mails@example.com").await;
     assert_eq!((has(&all, "Your order SO-"), has(&all, "did not go through")), (1, 1), "{all:?}");
     let failed = opened_mails(&t, "mails@example.com").await.into_iter().find(|m| m.0.contains("did not go through")).unwrap();
@@ -3178,8 +3088,10 @@ async fn buy_card(t: &T, key: &str) -> (String, Uuid) {
 /// An order the way 0.8.0 left one a gift card paid part of: invoiced at checkout, the card redeemed
 /// against the invoice, and the rest still to pay (`rest` is the request of the rest, made by the caller).
 async fn paid_part_the_old_way(t: &T, kind: Uuid, code: &str, placed: &Placed) {
-    // The request for the whole of it, which an earlier release never made.
-    t.k.cancel(&t.ctx, "PaymentRequest", placed.request.unwrap(), None).await.expect("the whole request goes");
+    // The payment for the whole of it, which an earlier release never asked.
+    let mgr = payments_manager(t).await;
+    t.k.run_action(&mgr, "PaymentIntent", placed.request.unwrap(), "void", json!({})).await.expect("the whole payment goes");
+    settle(t).await;
     let made = t.k.run_action(&t.ctx, "SalesOrder", placed.so, "make_sales_invoice", json!({})).await.expect("invoiced");
     let si: Uuid = made["id"].as_str().unwrap().parse().unwrap();
     t.submit("SalesInvoice", si).await;
@@ -3189,24 +3101,14 @@ async fn paid_part_the_old_way(t: &T, kind: Uuid, code: &str, placed: &Placed) {
         .expect("redeemed");
     tx.commit().await.unwrap();
     let (amount, pe) = (out["amount"].as_str().unwrap().to_string(), out["payment"].as_str().unwrap().to_string());
-    let so = t.get("SalesOrder", placed.so).await;
-    let sys = ferrum_domain::util::sys(&t.ctx);
-    let request =
-        t.k.insert(
-            &sys,
-            "PaymentRequest",
-            obj(json!({"company": so["company"], "sales_order": placed.so.to_string(), "order_number": placed.number, "gateway": "Gift Card",
-                       "currency": so["currency"], "currency_code": "INR", "amount": amount, "status": "Initiated"})),
-        )
-        .await
-        .expect("a request");
-    t.submit("PaymentRequest", uid(&request)).await;
-    t.sql(&format!("update e_payment_request set status = 'Paid', paid_at = now(), payment_entry = '{pe}' where id = '{}'", uid(&request))).await;
-    t.sql(&format!("update e_sales_order set ext = ext || jsonb_build_object('commerce_paid_by_card', '{amount}') where id = '{}'", placed.so)).await;
     t.sql(&format!(
-        "update e_payment_entry set ext = ext || jsonb_build_object('commerce_sales_order', '{}', 'commerce_payment_request', '{}') where id = '{pe}'",
-        placed.so,
-        uid(&request)
+        "update e_sales_order set ext = ext || jsonb_build_object('commerce_paid_by_card', '{amount}', 'commerce_card_entry', '{pe}') where id = '{}'",
+        placed.so
+    ))
+    .await;
+    t.sql(&format!(
+        "update e_payment_entry set ext = ext || jsonb_build_object('payments_source_entity', 'SalesOrder', 'payments_source_id', '{}') where id = '{pe}'",
+        placed.so
     ))
     .await;
 }
@@ -3238,14 +3140,14 @@ async fn the_rest_after_a_card() {
     assert_eq!(old.total, n("531"));
     paid_part_the_old_way(&t, kind, &code, &old).await;
     let retry = again(&old, "old@example.com", "fakepay").await.expect("the shopper may pay the rest");
-    assert_eq!((dec(&retry["payment_request"]["amount"]), retry["payment_request"]["status"].clone()), (n("31"), json!("Initiated")), "31 is left: {retry}");
-    let request: Uuid = retry["payment_request"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!((dec(&retry["payment"]["amount"]), retry["payment"]["status"].clone()), (n("31"), json!("Initiated")), "31 is left: {retry}");
+    let request: Uuid = retry["payment"]["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(t.get("SalesOrder", old.so).await["commerce_payment_status"], json!("Pending"));
-    t.k.run_action(&fakepay, "PaymentRequest", request, "mark_failed", json!({"reason": "declined"})).await.expect("failed");
+    fail_payment(&t, request).await;
     assert_eq!(t.get("SalesOrder", old.so).await["commerce_payment_status"], json!("Failed"), "a card's part is not the order paid");
     let retry = again(&old, "old@example.com", "fakepay").await.expect("and again");
-    assert_eq!(dec(&retry["payment_request"]["amount"]), n("31"));
-    pay(&t, &t.ctx, retry["payment_request"]["id"].as_str().unwrap().parse().unwrap(), n("31"), "fp_old_rest").await;
+    assert_eq!(dec(&retry["payment"]["amount"]), n("31"));
+    pay(&t, &t.ctx, retry["payment"]["id"].as_str().unwrap().parse().unwrap(), n("31"), "fp_old_rest").await;
     assert_eq!(t.get("SalesOrder", old.so).await["commerce_payment_status"], json!("Paid"));
     let done = again(&old, "old@example.com", "fakepay").await;
     assert!(matches!(done, Err(Error::Invalid(ref m)) if m.contains("already paid")), "nothing is left to pay: {done:?}");
@@ -3259,10 +3161,10 @@ async fn the_rest_after_a_card() {
     paid_part_the_old_way(&t, kind, &code, &lost).await;
     assert_eq!(dec(&card(account).await["balance"]), n("0"));
     let rest = again(&lost, "lost@example.com", "fakepay").await.expect("asked for the rest");
-    let rest_request: Uuid = rest["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    t.sql(&format!("update e_payment_request set expires_at = now() - interval '1 minute' where id = '{rest_request}'")).await;
+    let rest_request: Uuid = rest["payment"]["id"].as_str().unwrap().parse().unwrap();
+    expire_payment(&t, rest_request).await;
     ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("upkeep");
-    assert_eq!(t.get("PaymentRequest", rest_request).await["status"], json!("Expired"));
+    assert_eq!(t.get("PaymentIntent", rest_request).await["status"], json!("Expired"));
     let so = t.get("SalesOrder", lost.so).await;
     assert_eq!((so["docstatus"].clone(), so["commerce_payment_status"].clone()), (json!(2), json!("Refunded")), "cancelled by the upkeep");
     assert_eq!(dec(&card(account).await["balance"]), n("500"), "the card has what it paid back");
@@ -3277,18 +3179,18 @@ async fn the_rest_after_a_card() {
         .expect("checkout");
     let number = done["order"]["number"].as_str().unwrap().to_string();
     let token = done["order_token"].as_str().unwrap().to_string();
-    let first: Uuid = done["payment_request"]["id"].as_str().unwrap().parse().unwrap();
+    let first: Uuid = done["payment"]["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(dec(&card(account).await["held"]), n("500"));
     // What the card did, on the answer to checkout and on the order: what it holds, until when, what it has left; never its code.
     let card_says = &done["order"]["gift_card"];
     assert_eq!((dec(&card_says["held"]), dec(&card_says["paid"]), dec(&card_says["balance_left"])), (n("500"), n("0"), n("0")), "{card_says}");
     assert!(card_says["held_until"].is_string(), "{card_says}");
     assert!(!done.to_string().contains(&code), "the code is nowhere in the answer");
-    t.k.run_action(&fakepay, "PaymentRequest", first, "mark_failed", json!({"reason": "declined"})).await.expect("failed");
+    fail_payment(&t, first).await;
     let body = json!({"number": number, "email": "held2@example.com", "token": token, "payment_method": "fakepay"});
     let retry = t.ok(None, "POST", "/orders/pay", &[], Some(body)).await;
-    assert_eq!(dec(&retry["payment_request"]["amount"]), n("31"), "the card still holds its part: {retry}");
-    pay(&t, &t.ctx, retry["payment_request"]["id"].as_str().unwrap().parse().unwrap(), n("31"), "fp_held_rest").await;
+    assert_eq!(dec(&retry["payment"]["amount"]), n("31"), "the card still holds its part: {retry}");
+    pay(&t, &t.ctx, retry["payment"]["id"].as_str().unwrap().parse().unwrap(), n("31"), "fp_held_rest").await;
     assert_eq!(dec(&card(account).await["balance"]), n("0"), "paid: the invoice took the card's value");
     let order = t.ok(None, "POST", "/orders/lookup", &[], Some(json!({"number": number, "email": "held2@example.com", "token": token}))).await["order"].clone();
     let card_says = &order["gift_card"];
@@ -3314,13 +3216,13 @@ async fn the_rest_after_a_card() {
         .checkout(None, &cart, "rest-kept-0001", json!({"payment_method": "fakepay", "accept_terms": true, "gift_card": {"code": code}}))
         .await
         .expect("checkout");
-    let request: Uuid = done["payment_request"]["id"].as_str().unwrap().parse().unwrap();
-    t.sql(&format!("update e_payment_request set expires_at = now() - interval '1 minute' where id = '{request}'")).await;
+    let request: Uuid = done["payment"]["id"].as_str().unwrap().parse().unwrap();
+    expire_payment(&t, request).await;
     ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("upkeep");
     assert_eq!(dec(&card(account).await["held"]), n("0"), "let go");
     let body = json!({"number": done["order"]["number"], "email": "kept@example.com", "token": done["order_token"], "payment_method": "fakepay"});
     let retry = t.ok(None, "POST", "/orders/pay", &[], Some(body)).await;
-    assert_eq!(dec(&retry["payment_request"]["amount"]), n("531"), "the card holds nothing now: all of it is asked");
+    assert_eq!(dec(&retry["payment"]["amount"]), n("531"), "the card holds nothing now: all of it is asked");
 }
 
 #[test]
@@ -3368,7 +3270,7 @@ async fn change_preview() {
     let same = |seen: &Value, done: &Value| {
         let (mut a, mut b) = (seen.clone(), done.clone());
         for v in [&mut a, &mut b] {
-            for k in ["payment_request", "refund", "preview"] {
+            for k in ["payment", "refund", "preview"] {
                 v.as_object_mut().unwrap().remove(k);
             }
             // A line the change adds is given its id when it is saved.
@@ -3382,7 +3284,7 @@ async fn change_preview() {
         let t = &t;
         async move {
             assert_eq!(dec(&t.get("SalesOrder", so).await["rounded_total"]), grand, "asking changed nothing on the order");
-            assert_eq!(t.count("PaymentRequest", json!({"sales_order": so.to_string()})).await, requests, "and made no request");
+            assert_eq!(t.count("PaymentIntent", json!({"source_id": so.to_string()})).await, requests, "and made no request");
             assert_eq!(t.count("OrderRefund", json!({"sales_order": so.to_string()})).await, 0, "or refund");
         }
     };
@@ -3412,8 +3314,8 @@ async fn change_preview() {
     let so = t.get("SalesOrder", a.so).await;
     assert_eq!(dec(&so["rounded_total"]), n("365.8"));
     assert_eq!(so["items"].as_array().unwrap().len(), 2);
-    let request = uid(&t.find_one("PaymentRequest", json!({"sales_order": a.so.to_string(), "status": "Initiated"})).await);
-    assert_eq!(dec(&t.get("PaymentRequest", request).await["amount"]), n("365.8"));
+    let request = uid(&t.find_one("PaymentIntent", json!({"source_id": a.so.to_string(), "status": "Open"})).await);
+    assert_eq!(dec(&t.get("PaymentIntent", request).await["amount"]), n("365.8"));
     pay(&t, &t.ctx, request, n("365.8"), "fp_prev_a").await;
 
     // ───────────── paid, then to Maharashtra: another method, 120, the difference asked for through the card ─────────────
@@ -3643,7 +3545,7 @@ async fn four_companies() {
             admin_email: "admin@four.test".into(),
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
-            packages: vec!["commerce".into()],
+            packages: vec!["payments".into(), "commerce".into()],
             settings: None,
         })
         .await
@@ -3757,7 +3659,7 @@ async fn order_links_from_the_vault() {
             admin_email: "admin@shop.test".into(),
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
-            packages: vec!["commerce".into()],
+            packages: vec!["payments".into(), "commerce".into()],
             settings: None,
         })
         .await
@@ -3813,7 +3715,13 @@ async fn dollar_shop(slug: &str) -> Shop {
     let (inr, usd) = (t.find_one("Currency", json!({"code": "INR"})).await, t.find_one("Currency", json!({"code": "USD"})).await);
     t.insert("ExchangeRate", json!({"from_currency": usd["id"], "to_currency": inr["id"], "rate": "84.5", "valid_from": "2000-01-01"})).await;
     let settings = t.find_one("StoreSettings", json!({})).await;
-    t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"currency": usd["id"]})), None).await.expect("a store in dollars");
+    // Payments takes dollars on dollar accounts.
+    let pk = payments_for(t, shop.cid, "USD").await;
+    let methods = json!([{"gateway": "fakepay", "label": "Card", "expiry_minutes": 30, "pay_account": pk.card},
+                         {"gateway": "Cash on Delivery", "label": "Cash on delivery", "expiry_minutes": 0, "pay_account": pk.bank}]);
+    t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"currency": usd["id"], "payment_methods": methods})), None)
+        .await
+        .expect("a store in dollars");
     let rule = t.find_one("ShippingRule", json!({})).await;
     t.k.update(&t.ctx, "ShippingRule", uid(&rule), obj(json!({"enabled": false})), None).await.expect("no delivery charge");
     shop
@@ -3871,8 +3779,8 @@ async fn advances_in_another_currency() {
     let pay_and_ship = |placed: &Placed| {
         let (t, fakepay, request, so, total) = (&t, &fakepay, placed.request.unwrap(), placed.so, placed.total);
         async move {
-            let paid = json!({"amount": total.to_string(), "currency": "USD", "gateway_reference": format!("pi_{so}")});
-            let pe = t.k.run_action(fakepay, "PaymentRequest", request, "mark_paid", paid).await.expect("paid")["payment_entry"].clone();
+            pay(t, fakepay, request, total, &format!("pi_{so}")).await;
+            let pe = t.find_one("PaymentEntry", json!({"payments_source_id": so.to_string()})).await["id"].clone();
             let shipped = t.k.run_action(&t.ctx, "SalesOrder", so, "web_ship", json!({"notify": "No"})).await.expect("shipped and invoiced");
             let si = t.get("SalesInvoice", shipped["sales_invoice"]["id"].as_str().unwrap().parse().unwrap()).await;
             (si, pe.as_str().unwrap().parse::<Uuid>().unwrap())
@@ -3929,7 +3837,7 @@ async fn part_of_an_advance() {
     let fakepay = gateway(&t, "fakepay").await;
     let placed = place(&t, json!([{"item": "blue-mug", "qty": 1}, {"item": "logo-tee", "qty": 1}]), GUEST, "fakepay", "even-0001").await;
     assert_eq!(placed.total, n("9.07"));
-    t.k.run_action(&fakepay, "PaymentRequest", placed.request.unwrap(), "mark_paid", json!({"amount": "9.07", "currency": "USD"})).await.expect("paid");
+    pay(&t, &fakepay, placed.request.unwrap(), n("9.07"), "usd-1").await;
     let so = t.get("SalesOrder", placed.so).await;
     let mug_line = so["items"].as_array().unwrap().iter().find(|l| l["item"] == json!(mug.to_string())).unwrap()["id"].clone();
     let shipped =
@@ -4066,7 +3974,7 @@ async fn workspace_day() {
     let done = returned_mug(&t, "workspace-day-01").await;
     let at = |v: &Value| v.as_str().unwrap().parse::<Uuid>().unwrap();
     let so = t.get("SalesOrder", at(&done["sales_order"])).await;
-    let pe = t.get("PaymentEntry", at(&t.get("PaymentRequest", at(&done["payment_request"])).await["payment_entry"])).await;
+    let pe = t.get("PaymentEntry", at(&t.get("PaymentIntent", at(&done["payment"])).await["payment_entry"])).await;
     let je = t.get("JournalEntry", at(&done["journal_entry"])).await;
     assert_eq!(
         [&so["posting_date"], &pe["posting_date"], &pe["reference_date"], &je["posting_date"]],
@@ -4310,7 +4218,7 @@ async fn checkout_operation() {
     assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("external_effect"));
     assert_eq!(c.permissions, vec!["ShoppingCart:write".to_string()]);
     assert_eq!(c.input["properties"]["params"]["required"], json!(["client_key"]));
-    assert_eq!(returns(&c.output), ["currency", "id", "number", "payment_request", "rounded_total", "sales_order"]);
+    assert_eq!(returns(&c.output), ["currency", "id", "number", "payment", "rounded_total", "sales_order"]);
 
     // ───────────── an_agent_places_a_web_order ─────────────
     let cart = agent_cart(GUEST, "agent-a").await;
@@ -4320,8 +4228,8 @@ async fn checkout_operation() {
     assert_eq!((dec(&first.result["rounded_total"]), first.result["number"].clone()), (dec(&so["rounded_total"]), so["number"].clone()));
     assert_eq!(first.result["currency"], json!("INR"));
     let number = so["number"].as_str().unwrap().to_string();
-    let request = t.find_one("PaymentRequest", json!({"order_number": number})).await;
-    assert_eq!((request["status"].clone(), first.result["payment_request"].clone()), (json!("Initiated"), request["id"].clone()));
+    let request = t.find_one("PaymentIntent", json!({"source_id": so["id"]})).await;
+    assert_eq!((request["status"].clone(), first.result["payment"].clone()), (json!("Awaiting Payer"), request["id"].clone()));
     let held = t.get("ShoppingCart", cart.parse().unwrap()).await;
     assert_eq!((held["status"].clone(), dec(&held["rounded_total"])), (json!("Ordered"), dec(&so["rounded_total"])));
     assert!(events(&t, "commerce.order_placed").await.iter().any(|e| e["number"] == json!(number)), "the order's event is queued");
@@ -4331,7 +4239,7 @@ async fn checkout_operation() {
         t.k.invoke(&web, Invocation::new(CHECKOUT, ask(&cart, "Cash on Delivery", "agent-order-0001")).key("agent-a:checkout")).await.expect("repeated");
     assert!(again.repeated);
     assert_eq!(t.count("SalesOrder", json!({"number": number})).await, 1);
-    assert_eq!(t.count("PaymentRequest", json!({"order_number": number})).await, 1, "one payment request");
+    assert_eq!(t.count("PaymentIntent", json!({"source_id": so["id"]})).await, 1, "one payment");
     let changed = t.k.invoke(&web, Invocation::new(CHECKOUT, ask(&cart, "fakepay", "agent-order-0001")).key("agent-a:checkout")).await;
     assert_eq!(changed.as_ref().map_err(Error::code).unwrap_err(), "input_changed", "{changed:?}");
     let same_client =
@@ -5087,4 +4995,221 @@ async fn cash_on_delivery_with_telecom() {
     let again = t.checkout(None, &cart, "cod-tel-0005", cod).await;
     assert!(field_error(&again, "phone_verification").contains("already placed an order"), "{again:?}");
     assert_eq!(t.count("SalesOrder", json!({"commerce_phone_verification": vid})).await, 1, "one order on one check");
+}
+
+// ───────────────────────────── M1a: a web order is paid through Payments ─────────────────────────────
+
+fn run_one<F: std::future::Future<Output = ()> + Send + 'static>(scenario: F) {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(scenario).await.unwrap() });
+}
+
+/// The order's payments as Payments holds them (the administrator reads Payments' records).
+async fn intents_of(t: &T, so: Uuid) -> Vec<Doc> {
+    let q = ListQuery { filters: ferrum_kernel::query::parse_filters(&json!({"source_id": so.to_string()})).unwrap(), limit: Some(50), ..Default::default() };
+    t.k.list(&t.ctx, "PaymentIntent", &q).await.unwrap().rows
+}
+
+fn live(p: &Doc) -> bool {
+    matches!(p["status"].as_str(), Some("Open" | "Awaiting Payer" | "Processing" | "Authorized"))
+}
+
+#[test]
+fn checkout_creates_a_payment_and_the_order_is_paid_on_capture() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-pay").await;
+        let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 2}])).await;
+        t.cart_ok(&cart, "PUT", "/cart/details", Some(details(GUEST, "Asha Rao", "IN"))).await;
+        let body = json!({"payment_method": "fakepay", "accept_terms": true});
+        let done = t.checkout(None, &cart, "m1a-pay-0001", body.clone()).await.expect("checkout");
+        let total = dec(&done["order"]["totals"]["rounded_total"]);
+        let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
+        let pays = intents_of(&t, so).await;
+        assert_eq!(pays.len(), 1, "one payment");
+        let p = &pays[0];
+        assert_eq!(
+            (dec(&p["amount"]), p["source_entity"].clone(), p["purpose"].clone(), p["requested_by_app"].clone()),
+            (total, json!("SalesOrder"), json!("order"), json!("commerce"))
+        );
+        assert_eq!(t.get("SalesOrder", so).await["commerce_payment_status"], json!("Pending"));
+        // The same checkout again: the same payment, no second one.
+        let again = t.checkout(None, &cart, "m1a-pay-0001", body).await.expect("replayed");
+        assert_eq!(again["payment"]["id"], p["id"]);
+        assert_eq!(intents_of(&t, so).await.len(), 1, "the checkout repeated asks nothing new");
+        pay(&t, &t.ctx, uid(p), total, "m1a-1").await;
+        assert_eq!(t.get("SalesOrder", so).await["commerce_payment_status"], json!("Paid"));
+        let receipt = t.find_one("PaymentEntry", json!({"payments_source_id": so.to_string()})).await;
+        assert_eq!(dec(&receipt["paid_amount"]), total, "Payments booked the receipt, naming the order");
+        let paid_events = |evs: Vec<Value>| evs.iter().filter(|e| e["sales_order"] == json!(so.to_string())).count();
+        assert_eq!(paid_events(events(&t, "commerce.order_paid").await), 1, "order_paid once");
+        // Payments' event handed out again (a redelivery): claimed already, nothing changes.
+        t.sql("update outbox set dispatched_at = null where topic like 'payments.intent_%'").await;
+        settle(&t).await;
+        assert_eq!(paid_events(events(&t, "commerce.order_paid").await), 1, "a repeated event changes nothing (first_time)");
+    });
+}
+
+#[test]
+fn web_status_follows_payments_and_gift_cards() {
+    run_one(async {
+        let (shop, _kind, code, account) = card_shop("m1a-card").await;
+        let t = &shop.t;
+        let card = |a: Uuid| async move { t.get("StoredValueAccount", a).await };
+        // A tee (472 with tax and delivery) against a card of 500: the card holds 500? No: buy two tees so the card holds part.
+        let (cart, _) = t.new_cart(None, json!([{"item": "logo-tee", "qty": 2}])).await;
+        t.cart_ok(&cart, "PUT", "/cart/details", Some(details("split@example.com", "Split", "IN"))).await;
+        let done = t
+            .checkout(None, &cart, "m1a-card-0001", json!({"payment_method": "fakepay", "accept_terms": true, "gift_card": {"code": code}}))
+            .await
+            .expect("checkout");
+        let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
+        assert_eq!(t.get("SalesOrder", so).await["commerce_payment_status"], json!("Pending"));
+        assert_eq!(dec(&card(account).await["held"]), n("500"), "the card holds its part");
+        let first: Uuid = done["payment"]["id"].as_str().unwrap().parse().unwrap();
+        fail_payment(t, first).await;
+        assert_eq!(t.get("SalesOrder", so).await["commerce_payment_status"], json!("Failed"));
+        assert_eq!(dec(&card(account).await["held"]), n("0"), "the hold is let go when nothing is live");
+        // Paid again (n = 2), without the card now: the whole is asked and taken.
+        let token = done["order_token"].as_str().unwrap();
+        let retry = t
+            .ok(
+                None,
+                "POST",
+                "/orders/pay",
+                &[],
+                Some(json!({"number": done["order"]["number"], "email": "split@example.com", "token": token, "payment_method": "fakepay"})),
+            )
+            .await;
+        let second: Uuid = retry["payment"]["id"].as_str().unwrap().parse().unwrap();
+        assert_ne!(second, first);
+        pay(t, &t.ctx, second, Decimal::ZERO, "m1a-card-2").await;
+        assert_eq!(t.get("SalesOrder", so).await["commerce_payment_status"], json!("Paid"));
+    });
+}
+
+#[test]
+fn an_edit_asks_the_balance_only_after_the_old_payment_ends() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-edit").await;
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "fakepay", "m1a-edit-0001").await;
+        settle(&t).await;
+        let line = t.get("SalesOrder", a.so).await["items"][0]["idx"].clone();
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_update_items", json!({"changes": [{"line": line, "qty": "2"}], "notify": "No"}))
+            .await
+            .expect("changed");
+        let order = t.get("SalesOrder", a.so).await;
+        let total = dec(&order["rounded_total"]);
+        // The old payment is closing; nothing new is asked while it is.
+        let pays = intents_of(&t, a.so).await;
+        assert_eq!(pays.iter().filter(|p| live(p)).count(), 1, "no second live payment while the first closes: {pays:?}");
+        assert_eq!(dec(&order["commerce_balance_due"]), total, "the balance waits on the order");
+        // Payments confirms the void: the balance is asked now, once.
+        settle(&t).await;
+        let pays = intents_of(&t, a.so).await;
+        let asked: Vec<&Doc> = pays.iter().filter(|p| live(p)).collect();
+        assert_eq!(asked.len(), 1, "{pays:?}");
+        assert_eq!((dec(&asked[0]["amount"]), asked[0]["purpose"].clone()), (total, json!("balance:2")));
+        assert!(t.get("SalesOrder", a.so).await["commerce_balance_due"].is_null());
+    });
+}
+
+#[test]
+fn an_unpaid_order_is_cancelled_only_after_reading_its_payment() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-unpaid").await;
+        let settings = t.find_one("StoreSettings", json!({})).await;
+        t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"cancel_unpaid_orders": true})), None).await.unwrap();
+        let paid = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "fakepay", "m1a-unpaid-0001").await;
+        settle(&t).await;
+        // Taken at the provider, but neither Payments' read-back nor its event has reached Commerce.
+        kit().fake.pay(&chosen(paid.request.unwrap(), 1));
+        let mgr = payments_manager(&t).await;
+        t.k.run_action(&mgr, "PaymentIntent", paid.request.unwrap(), "sync", Value::Null).await.expect("sync");
+        t.sql(&format!("update e_sales_order set updated_at = now() - interval '20 minutes' where id = '{}'", paid.so)).await;
+        ferrum_app_commerce::maintenance(&t.k, t.ctx.tenant).await.expect("upkeep");
+        let so = t.get("SalesOrder", paid.so).await;
+        assert_eq!((so["docstatus"].clone(), so["commerce_payment_status"].clone()), (json!(1), json!("Paid")), "read, not guessed: not cancelled");
+        // Really expired: cancelled, its stock released.
+        let before = t.available("blue-mug").await;
+        let lost = place(&t, json!([{"item": "blue-mug", "qty": 1}]), "lost@example.com", "fakepay", "m1a-unpaid-0002").await;
+        expire_payment(&t, lost.request.unwrap()).await;
+        assert_eq!(t.get("SalesOrder", lost.so).await["docstatus"], json!(2));
+        assert_eq!(t.available("blue-mug").await, before);
+    });
+}
+
+#[test]
+fn advances_reach_the_invoice_whenever_the_receipt_posts() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-advance").await;
+        // (a) Paid, then invoiced: the receipt is applied when the invoice is submitted.
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "fakepay", "m1a-adv-0001").await;
+        pay(&t, &t.ctx, a.request.unwrap(), a.total, "adv-a").await;
+        let shipped = t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"notify": "No"})).await.expect("shipped and invoiced");
+        let si = t.get("SalesInvoice", uid(shipped["sales_invoice"].as_object().unwrap())).await;
+        assert_eq!(dec(&si["outstanding_amount"]), Decimal::ZERO);
+        // (b) Invoiced first (cash on delivery), the receipt posted after: applied when Payments says it posted.
+        let b = place(&t, json!([{"item": "blue-mug", "qty": 1}]), "cod@example.com", "Cash on Delivery", "m1a-adv-0002").await;
+        t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_ship", json!({"notify": "No", "invoice": "No"})).await.expect("shipped");
+        let made = t.k.run_action(&t.ctx, "SalesOrder", b.so, "web_invoice", json!({})).await.expect("invoiced");
+        let si_b = uid(made["sales_invoice"].as_object().unwrap());
+        assert!(dec(&t.get("SalesInvoice", si_b).await["outstanding_amount"]) > Decimal::ZERO, "nothing received yet");
+        pay(&t, &t.ctx, b.request.unwrap(), b.total, "adv-b").await;
+        assert_eq!(dec(&t.get("SalesInvoice", si_b).await["outstanding_amount"]), Decimal::ZERO, "applied on movement_posted");
+    });
+}
+
+#[test]
+fn a_method_without_a_payment_account_is_not_offered() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-methods").await;
+        let settings = t.find_one("StoreSettings", json!({})).await;
+        let without = json!([{"gateway": "Manual", "label": "Bank transfer", "enabled": true}]);
+        let refused = t.k.update(&t.ctx, "StoreSettings", uid(&settings), obj(json!({"payment_methods": without})), None).await;
+        match refused {
+            Err(Error::Validation(f)) => assert!(f.iter().any(|e| e.field == "pay_account" && e.message.contains("choose the payment account")), "{f:?}"),
+            other => panic!("a method without a payment account is refused: {other:?}"),
+        }
+        // An old workspace's method (no account, written before this release): left out of what checkout offers.
+        t.sql("update e_store_settings__payment_methods set pay_account = null where gateway = 'fakepay'").await;
+        let store = t.get_pub("/store").await;
+        assert!(store["payment_methods"].as_array().unwrap().iter().all(|m| m["gateway"] != json!("fakepay")), "{store}");
+        let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+        t.cart_ok(&cart, "PUT", "/cart/details", Some(details(GUEST, "Asha Rao", "IN"))).await;
+        let r = t.checkout(None, &cart, "m1a-methods-1", json!({"payment_method": "fakepay", "accept_terms": true})).await;
+        assert!(field_error(&r, "payment_method").contains("choose how to pay"), "{r:?}");
+    });
+}
+
+#[test]
+fn capture_on_shipment() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1a-held").await;
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 2}]), GUEST, "heldpay", "m1a-held-0001").await;
+        pay(&t, &t.ctx, a.request.unwrap(), a.total, "held-1").await;
+        assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Authorized"), "held, not taken");
+        let line = t.get("SalesOrder", a.so).await["items"][0]["id"].clone();
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"lines": [{"line": line, "qty": "1"}], "notify": "No", "invoice": "No"}))
+            .await
+            .expect("first parcel");
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"notify": "No", "invoice": "No"})).await.expect("second parcel");
+        let route = format!("POST /payments/{}/capture", chosen(a.request.unwrap(), 1));
+        assert_eq!(kit().fake.calls(&route), 1, "one capture, asked at the first shipment");
+        settle(&t).await;
+        assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Paid"));
+    });
+}
+
+#[test]
+fn packages_are_valid_without_payment_requests() {
+    let packages = ferrum_app_commerce::packages().expect("the three packages load");
+    assert_eq!(packages.len(), 3);
+    for p in &packages {
+        for e in &p.entities {
+            assert!(!matches!(e.name.as_str(), "PaymentRequest" | "PaymentException"), "{} still declares {}", p.name(), e.name);
+        }
+    }
+    let commerce = packages.iter().find(|p| p.name() == "commerce").unwrap();
+    assert!(commerce.manifest.uses.iter().any(|u| u.capability == "payments.payment_intent.create"), "Commerce asks Payments through uses");
 }

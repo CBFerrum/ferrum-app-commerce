@@ -9,8 +9,7 @@
 //! recorded as owed, either way, on the order, and the shopper told.
 
 use crate::cart::address_text;
-use crate::gift_card::GIFT_CARD;
-use crate::payment::{open_request, param_text};
+use crate::payment::param_text;
 use crate::refund::{for_person, reason_named};
 use crate::shipping::{Place, Rule, enabled_rules};
 use crate::store::Store;
@@ -81,15 +80,12 @@ fn address(params: &Value) -> Result<Option<Map<String, Value>>> {
 
 /// What the order's payments leave it owing: its total less what was paid, plus what edits sent back.
 /// Positive: the shopper owes it; negative: the store owes the shopper.
-pub async fn owed(tx: &mut ferrum_kernel::Tx, tenant: Uuid, so: &Doc) -> Result<Decimal> {
+pub async fn owed(k: &ferrum_kernel::Kernel, ctx: &ferrum_kernel::Ctx, tx: &mut ferrum_kernel::Tx, so: &Doc) -> Result<Decimal> {
+    let tenant = ctx.tenant;
     let so_id = id(so, "id").ok_or_else(|| Error::internal("order without id"))?;
-    let paid: Decimal = sqlx::query_scalar(
-        "select coalesce(sum(amount), 0) from e_payment_request where tenant_id = $1 and sales_order = $2 and status = 'Paid' and docstatus = 1",
-    )
-    .bind(tenant)
-    .bind(so_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    // What payments took (read from Payments: captured, not late) and what a gift card paid.
+    let paid: Decimal =
+        crate::payments::of_order(k, ctx, tx, so_id).await?.iter().map(crate::payments::Pay::taken).sum::<Decimal>() + d(so, "commerce_paid_by_card");
     let back: Decimal = sqlx::query_scalar(
         "select coalesce(sum(amount), 0) from e_order_refund where tenant_id = $1 and sales_order = $2 and kind = 'Adjustment' and status in ('Requested', 'Approved', 'Refund Failed', 'Refunded')",
     )
@@ -109,7 +105,7 @@ pub async fn refresh_owed(k: &ferrum_kernel::Kernel, ctx: &ferrum_kernel::Ctx, t
     if d(&so, "commerce_amount_owed").is_zero() {
         return Ok(());
     }
-    let now = owed(tx, ctx.tenant, &so).await?;
+    let now = owed(k, ctx, tx, &so).await?;
     let mut v = Doc::new();
     set(&mut v, "commerce_amount_owed", money(now));
     k.set_values_tx(&sys(ctx), tx, "SalesOrder", so_id, v).await
@@ -235,81 +231,61 @@ pub async fn web_update_items(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) ->
     let mut settlement = json!({"kind": "none", "amount": money(Decimal::ZERO)});
     let label_of = |gateway: &str| store.method(gateway).map(|m| m.label.clone()).unwrap_or_else(|| gateway.to_string());
     let methods_of = |gateway: &str| store.method(gateway).cloned();
-    let open = find(
-        hc.kernel,
-        &sctx,
-        hc.tx,
-        "PaymentRequest",
-        vec![Filter::eq("sales_order", so_id.to_string()), Filter::eq("status", "Initiated"), Filter::eq("docstatus", 1)],
-        None,
-        20,
-    )
-    .await?;
-    let mut balance = owed(hc.tx, hc.ctx.tenant, &after).await?;
-    if !open.is_empty() {
-        // Not paid yet: the request asked for the old total is replaced by one for the new.
-        let gateway = open.first().and_then(|r| s(r, "gateway")).map(str::to_string);
-        for r in &open {
-            hc.kernel.cancel_tx(&sctx, hc.tx, "PaymentRequest", id(r, "id").unwrap_or_default(), None).await?;
+    let pays = crate::payments::of_order(hc.kernel, &sctx, hc.tx, so_id).await?;
+    let mut balance = owed(hc.kernel, &sctx, hc.tx, &after).await?;
+    let live: Vec<&crate::payments::Pay> = pays.iter().filter(|p| p.live()).collect();
+    if balance > Decimal::ZERO {
+        // Owing more: asked through the method it was paid with (or will be), and only once every live payment ended
+        // (S1 2.16 rule 4): each is voided now and the balance waits on the order until Payments says they ended.
+        let method = s(&after, "commerce_payment_method").and_then(methods_of).or_else(|| store.payment_methods.first().cloned());
+        for p in &live {
+            if let crate::payments::Voided::Taken = crate::payments::void(hc.kernel, &sctx, hc.tx, p, "the order was changed").await? {
+                return Err(Error::invalid("a payment of this order was just taken: change it again once its status shows"));
+            }
         }
-        if let Some(method) = gateway.as_deref().and_then(methods_of)
-            && balance > Decimal::ZERO
-        {
-            let made = open_request(hc.kernel, &sctx, hc.tx, &store, &after, &method, None, balance).await?;
-            requested = json!(s(&made, "id"));
-            settlement = json!({"kind": "charge", "amount": money(balance), "gateway": method.gateway, "label": method.label, "replaces_open_request": true});
-            balance = Decimal::ZERO;
-        }
-    } else if balance > Decimal::ZERO {
-        // Paid, and now owing more: asked for through the method it was paid with (a card's part is not one).
-        let paid_by: Option<String> = sqlx::query_scalar(
-            "select gateway from e_payment_request where tenant_id = $1 and sales_order = $2 and status = 'Paid' and docstatus = 1 and gateway <> $3 order by paid_at desc nulls last limit 1",
-        )
-        .bind(hc.ctx.tenant)
-        .bind(so_id)
-        .bind(GIFT_CARD)
-        .fetch_optional(&mut **hc.tx)
-        .await?;
-        let method = paid_by.as_deref().and_then(methods_of).or_else(|| store.payment_methods.first().cloned());
         if let Some(method) = method {
-            let made = open_request(hc.kernel, &sctx, hc.tx, &store, &after, &method, None, balance).await?;
-            requested = json!(s(&made, "id"));
-            settlement = json!({"kind": "charge", "amount": money(balance), "gateway": method.gateway, "label": method.label, "replaces_open_request": false});
+            let taken: Decimal = pays.iter().map(crate::payments::Pay::taken).sum();
+            let ask = total - taken - d(&after, "commerce_paid_by_card");
+            if live.is_empty() {
+                let n = pays.len() + 1;
+                let made = crate::payments::ask(
+                    hc.kernel,
+                    &sctx,
+                    hc.tx,
+                    &store,
+                    &after,
+                    crate::payments::Ask {
+                        method: &method,
+                        amount: ask,
+                        purpose: format!("balance:{n}"),
+                        n,
+                        return_url: None,
+                        invoice: None,
+                        save_method: false,
+                    },
+                )
+                .await?;
+                requested = json!(made.id);
+            } else {
+                // Asked by the sink once the voided payments ended.
+                let mut v = Doc::new();
+                set(&mut v, "commerce_balance_due", money(ask));
+                hc.kernel.set_values_tx(&sctx, hc.tx, "SalesOrder", so_id, v).await?;
+            }
+            settlement =
+                json!({"kind": "charge", "amount": money(ask), "gateway": method.gateway, "label": method.label, "replaces_open_request": !live.is_empty()});
             balance = Decimal::ZERO;
         }
     } else if balance < Decimal::ZERO {
-        // Paid, and now owing less: sent back through a payment that can take it (a gateway's, not a card's).
+        // Owing less: sent back from a payment that can take it (newest first), through Payments (M1b).
         let back = -balance;
-        let found: Vec<(Uuid, Decimal)> = sqlx::query_as(
-            "select id, amount from e_payment_request where tenant_id = $1 and sales_order = $2 and status = 'Paid' and docstatus = 1 and gateway <> $3 order by paid_at desc nulls last",
-        )
-        .bind(hc.ctx.tenant)
-        .bind(so_id)
-        .bind(GIFT_CARD)
-        .fetch_all(&mut **hc.tx)
-        .await?;
-        let mut target = None;
-        for (pr, amount) in found {
-            let held: Decimal = sqlx::query_scalar(
-                "select coalesce(sum(amount), 0) from e_order_refund where tenant_id = $1 and payment_request = $2 and status in ('Requested', 'Approved', 'Refund Failed', 'Refunded')",
-            )
-            .bind(hc.ctx.tenant)
-            .bind(pr)
-            .fetch_one(&mut **hc.tx)
-            .await?;
-            if amount - held >= back {
-                target = Some(pr);
-                break;
-            }
-        }
-        if let Some(pr_id) = target {
-            let pr = get(hc.kernel, hc.ctx, hc.tx, "PaymentRequest", pr_id).await?;
+        let target = pays.iter().find(|p| p.refundable() >= back).cloned();
+        if let Some(pay) = target {
             let reason = reason_named(hc, "Order changed").await?;
             let refund = json!({
                 "company": s(&after, "company"), "sales_order": so_id.to_string(), "order_number": s(&after, "number"), "customer": s(&after, "customer"),
                 "kind": "Adjustment", "reason": reason.to_string(), "note": param_text(params, "note", 2000)?, "notify_customer": false,
-                "payment_request": pr_id.to_string(), "gateway": s(&pr, "gateway"), "payment_reference": s(&pr, "gateway_reference"),
-                "currency": s(&pr, "currency"), "currency_code": s(&pr, "currency_code"), "amount": money(back), "requested_by": hc.ctx.email.clone(), "booked": false,
+                "payment": pay.id.to_string(), "currency": s(&after, "currency"), "currency_code": store.currency_code, "amount": money(back), "requested_by": hc.ctx.email.clone(), "booked": false,
             });
             let made = hc.kernel.insert_tx(&sctx, hc.tx, "OrderRefund", refund.as_object().cloned().unwrap_or_default()).await?;
             let rid = id(&made, "id").ok_or_else(|| Error::internal("refund without id"))?;
@@ -318,9 +294,9 @@ pub async fn web_update_items(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) ->
             }
             refunded = json!(rid.to_string());
             let sent = get(hc.kernel, &sctx, hc.tx, "OrderRefund", rid).await?;
-            let gateway = s(&pr, "gateway").unwrap_or_default();
+            let gateway = s(&after, "commerce_payment_method").unwrap_or_default();
             settlement = json!({"kind": "refund", "amount": money(back), "gateway": gateway, "label": label_of(gateway), "status": s(&sent, "status")});
-            balance = owed(hc.tx, hc.ctx.tenant, &after).await?;
+            balance = owed(hc.kernel, &sctx, hc.tx, &after).await?;
         }
     }
     if balance != Decimal::ZERO {
@@ -347,7 +323,7 @@ pub async fn web_update_items(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) ->
     summary.insert("total".into(), money(total));
     summary.insert("difference".into(), money(difference));
     summary.insert("owed".into(), money(balance));
-    summary.insert("payment_request".into(), requested);
+    summary.insert("payment".into(), requested);
     summary.insert("refund".into(), refunded);
     summary.insert("settlement".into(), settlement);
     summary.insert("lines".into(), lines_view(&get(hc.kernel, hc.ctx, hc.tx, "SalesOrder", so_id).await?, &store));
@@ -396,7 +372,7 @@ pub async fn preview(k: &Kernel, user: &Ctx, body: &Map<String, Value>) -> Resul
         let mut out = web_update_items(&mut hc, &so, &params).await?;
         // What the save would make is not there to point at.
         if let Some(m) = out.as_object_mut() {
-            m.insert("payment_request".into(), Value::Null);
+            m.insert("payment".into(), Value::Null);
             m.insert("refund".into(), Value::Null);
             m.insert("preview".into(), json!(true));
         }

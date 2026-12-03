@@ -5,9 +5,10 @@
 //! * Carts (`ShoppingCart`) are sales-shaped documents priced by `ferrum_app_erp::pricing` on every
 //!   change, so a cart, the sales order made from it and that order's invoice agree to the cent.
 //!   Shipping is a service line priced by a `ShippingRule`; a `CouponCode` unlocks a pricing rule.
-//! * Checkout turns a cart into a submitted `SalesOrder` and a `PaymentRequest`. Gateway plugins
-//!   confirm payments through the request's `mark_paid` action, which books a `PaymentEntry` (an
-//!   advance on the order, applied to its invoice when that is submitted).
+//! * Checkout turns a cart into a submitted `SalesOrder` and asks the Payments app for its payment
+//!   (`payments.rs`); Payments takes and books the money, and its events (`sink.rs`), read back each
+//!   time, move the order's web status. A receipt is applied to the order's invoice when that is
+//!   submitted, or when the receipt posts later.
 //! * The storefront is a `Site`: the public at `/api/site/{tenant}/commerce/...`, signed-in
 //!   customers at `/api/app/commerce/...` — see `packages/commerce/README.md`.
 
@@ -27,12 +28,14 @@ mod orders;
 mod otp;
 mod pages;
 mod payment;
+mod payments;
 mod refund;
 mod reports;
 mod resend;
 mod ship;
 mod shipping;
 mod shopper;
+mod sink;
 mod site;
 mod store;
 mod subscriptions;
@@ -63,14 +66,13 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("ShippingRule", Arc::new(shipping::ShippingRuleHook))
         .register("CouponCode", Arc::new(coupon::CouponHook))
         .register("PricingRule", Arc::new(coupon::PricingRuleGuard))
-        .register("PaymentRequest", Arc::new(payment::PaymentRequestHook))
-        .register("PaymentException", Arc::new(payment::PaymentExceptionHook))
         .register("OrderRefund", Arc::new(refund::OrderRefundHook))
         .register("ReturnRequest", Arc::new(shopper::ReturnRequestHook))
         .register("DeliveryNote", Arc::new(ship::DeliveryHook))
         .register("SalesOrder", Arc::new(payment::WebOrderHook))
         .register("SalesInvoice", Arc::new(payment::AdvanceHook))
-        .register("PaymentEntry", Arc::new(payment::PaymentEntryHook));
+        .register("PaymentEntry", Arc::new(payment::PaymentEntryHook))
+        .add_event_sink(Arc::new(sink::PaymentEvents));
     // The connector with Finance: only where Store Subscriptions is installed.
     hooks.scoped(&[subscriptions::PACKAGE.to_string()], |h| {
         h.register("SalesOrder", Arc::new(subscriptions::OrderHook)).register("SalesInvoice", Arc::new(subscriptions::RenewalHook));

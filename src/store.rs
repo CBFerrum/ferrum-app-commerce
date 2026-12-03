@@ -18,8 +18,11 @@ pub const WEB_SHOP: &str = "Web Shop";
 pub struct PaymentMethod {
     pub gateway: String,
     pub label: String,
-    pub account: Option<Uuid>,
+    /// Where Payments takes this method's money (a PaymentAccount); a method without one is not offered.
+    pub pay_account: Option<Uuid>,
     pub expiry_minutes: i64,
+    /// The payment is held at checkout and taken at the first shipment.
+    pub capture_on_shipment: bool,
     pub instructions: Option<String>,
 }
 
@@ -161,12 +164,15 @@ impl Store {
         }
         let payment_methods = rows(&doc, "payment_methods")
             .iter()
-            .filter(|r| b(r, "enabled"))
+            // What checkout offers: enabled methods paid into a payment account (an old workspace's method without one
+            // is left out until someone chooses its account).
+            .filter(|r| b(r, "enabled") && id(r, "pay_account").is_some())
             .filter_map(|r| {
                 Some(PaymentMethod {
                     gateway: s(r, "gateway")?.to_string(),
                     label: s(r, "label").unwrap_or_else(|| s(r, "gateway").unwrap_or_default()).to_string(),
-                    account: id(r, "payment_account"),
+                    pay_account: id(r, "pay_account"),
+                    capture_on_shipment: b(r, "capture_on_shipment"),
                     expiry_minutes: r.get("expiry_minutes").and_then(Value::as_i64).unwrap_or(60).max(0),
                     instructions: s(r, "instructions").map(str::to_string),
                 })
@@ -350,15 +356,43 @@ impl DocHook for SettingsHook {
         for (i, r) in rows(doc, "payment_methods").iter().enumerate() {
             let g = s(r, "gateway").unwrap_or_default();
             if !valid_gateway(g) {
-                errors.push(FieldError::new("gateway", format!("use a gateway plugin's name, {MANUAL} or {CASH_ON_DELIVERY}")).in_row("payment_methods", i));
+                errors.push(
+                    FieldError::new("gateway", format!("use {MANUAL}, {CASH_ON_DELIVERY} or a short lowercase name for an online method"))
+                        .in_row("payment_methods", i),
+                );
             } else if !gateways.insert(g.to_string()) {
                 errors.push(FieldError::new("gateway", "listed twice").in_row("payment_methods", i));
             }
-            if let Some(acc) = id(r, "payment_account") {
-                let a = get(k, &sctx, tx, "Account", acc).await?;
-                if id(&a, "company") != Some(company) || !matches!(s(&a, "account_type"), Some("Bank" | "Cash")) {
-                    errors.push(FieldError::new("payment_account", "choose a bank or cash account of the store's company").in_row("payment_methods", i));
-                }
+            if !b(r, "enabled") {
+                continue;
+            }
+            // Payments takes the money: the method's account is read from Payments (never its connection).
+            let Some(acc) = id(r, "pay_account") else {
+                errors.push(
+                    FieldError::new("pay_account", "choose the payment account this method is paid into (Payments, Payment Accounts)")
+                        .in_row("payment_methods", i),
+                );
+                continue;
+            };
+            let a = crate::payments::account(k, &sctx, tx, acc).await?;
+            let manual = a.get("connection_id").is_none_or(Value::is_null);
+            let why = if id(&a, "company") != Some(company) {
+                Some("is another company's")
+            } else if id(&a, "currency") != id(doc, "currency").or(Some(co.currency_id)) {
+                Some("is in another currency than the store")
+            } else if b(&a, "disabled") {
+                Some("is switched off")
+            } else if is_offline(g) && !manual {
+                Some("Manual and Cash on Delivery need a manual payment account")
+            } else if !is_offline(g) && manual {
+                Some("an online method needs a provider's payment account")
+            } else if b(r, "capture_on_shipment") && !b(&a, "holds_money") {
+                Some("this payment account cannot hold a payment until shipment")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                errors.push(FieldError::new("pay_account", why).in_row("payment_methods", i));
             }
         }
         if errors.is_empty() {

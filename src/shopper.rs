@@ -333,7 +333,7 @@ pub async fn request_return(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) -> R
 pub struct ReturnRequestHook;
 
 fn person(hc: &HookCtx<'_>) -> Result<()> {
-    if hc.ctx.outside || hc.ctx.email.ends_with(crate::payment::PLUGIN_DOMAIN) {
+    if hc.ctx.outside {
         return Err(Error::Forbidden("a person at the store decides this".into()));
     }
     Ok(())

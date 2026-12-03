@@ -1,9 +1,9 @@
-//! Every-minute upkeep for each tenant running the store: unpaid (open or failed) payment
-//! requests past their expiry become Expired (and, when the store says so, their orders are cancelled, releasing
-//! the stock they reserved); idle carts with items become Abandoned (an event lets a mailer
+//! Every-minute upkeep for each tenant running the store: web orders still Pending whose payments ended are followed
+//! as the sink follows them (a lost event repaired; Payments expires its own payments), and, when the store says so,
+//! cancelled once read unpaid, releasing the stock they reserved; idle carts with items become Abandoned (an event lets a mailer
 //! send a reminder), old carts Expired. Each step is idempotent and bounded per run.
 
-use crate::payment::refresh_order;
+use crate::payment::refresh_with;
 use crate::store::Store;
 use ferrum_domain::util::{d, id, s};
 use ferrum_kernel::{Ctx, Error, Kernel, Result, outbox, with_retry};
@@ -27,7 +27,7 @@ pub async fn run(k: &Kernel, tenant: Uuid) -> Result<()> {
         tx.commit().await?;
         store
     };
-    expire_requests(k, &ctx, store.as_ref()).await?;
+    unpaid_orders(k, &ctx, store.as_ref()).await?;
     if let Some(store) = store {
         let mut tx = k.db.tenant_tx(tenant).await?;
         crate::store::mark_delivery_charge(&mut tx, tenant, store.shipping_item).await?;
@@ -169,13 +169,14 @@ pub async fn stock_alerts(k: &Kernel, ctx: &Ctx, store: &Store) -> Result<usize>
     Ok(told)
 }
 
-/// Expires overdue requests one by one (each in its own transaction, re-checked under lock).
-pub async fn expire_requests(k: &Kernel, ctx: &Ctx, store: Option<&Store>) -> Result<usize> {
+/// Repairs a lost event (S1 2.16 rule 2: "unpaid" is never decided without reading): web orders Pending for more than
+/// 15 minutes whose payments Payments says are no longer live are followed as the sink follows an ended payment.
+pub async fn unpaid_orders(k: &Kernel, ctx: &Ctx, store: Option<&Store>) -> Result<usize> {
     let due: Vec<Uuid> = {
         let mut tx = k.db.tenant_tx(ctx.tenant).await?;
         let due = sqlx::query_scalar(
-            "select id from e_payment_request where tenant_id = $1 and docstatus = 1 and status in ('Initiated', 'Failed') and expires_at <= now() \
-             order by expires_at limit $2",
+            "select id from e_sales_order where tenant_id = $1 and docstatus = 1 and ext->>'commerce_payment_status' = 'Pending' \
+             and coalesce((ext->>'commerce_web_order')::boolean, false) and updated_at < now() - interval '15 minutes' order by updated_at limit $2",
         )
         .bind(ctx.tenant)
         .bind(BATCH)
@@ -184,74 +185,47 @@ pub async fn expire_requests(k: &Kernel, ctx: &Ctx, store: Option<&Store>) -> Re
         tx.commit().await?;
         due
     };
-    let mut expired = 0;
-    for pr in due {
-        let order = with_retry(|| async {
+    let mut followed = 0;
+    for so in due {
+        let ended = with_retry(|| async {
             let mut tx = k.db.tenant_tx(ctx.tenant).await?;
-            let doc = k.get_tx(ctx, &mut tx, "PaymentRequest", pr, true).await?;
-            let overdue = s(&doc, "expires_at").and_then(|t| ferrum_kernel::value::parse_datetime(t).ok()).is_some_and(|t| t <= crate::now());
-            if !matches!(s(&doc, "status"), Some("Initiated" | "Failed")) || !overdue {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-            let mut v = ferrum_kernel::Doc::new();
-            v.insert("status".into(), json!("Expired"));
-            k.set_values_tx(ctx, &mut tx, "PaymentRequest", pr, v).await?;
-            let so = id(&doc, "sales_order");
-            if let Some(so) = so {
-                refresh_order(k, ctx, &mut tx, so).await?;
-                // The rest of an order a gift card holds part of will not be paid now: the card is let go.
-                let still_open: bool = sqlx::query_scalar(
-                    "select exists(select 1 from e_payment_request where tenant_id = $1 and sales_order = $2 and docstatus = 1 and status = 'Initiated')",
-                )
-                .bind(ctx.tenant)
-                .bind(so)
-                .fetch_one(&mut *tx)
-                .await?;
-                if let (false, Some(store)) = (still_open, store) {
-                    crate::gift_card::unhold(k, ctx, &mut tx, store, so).await?;
-                }
-                let event = json!({"sales_order": so, "number": s(&doc, "order_number"), "payment_request": pr, "email": s(&doc, "payer_email")});
-                outbox::enqueue(&mut tx, ctx.tenant, "commerce.payment_expired", Some("SalesOrder"), Some(so), event).await?;
-            }
+            k.get_tx(ctx, &mut tx, "SalesOrder", so, true).await?;
+            let pays = crate::payments::of_order(k, ctx, &mut tx, so).await?;
+            refresh_with(k, ctx, &mut tx, so, &pays).await?;
+            let ended = match store {
+                Some(store) => crate::sink::ended(k, ctx, &mut tx, store, so, &pays, None).await?,
+                None => false,
+            };
             tx.commit().await?;
-            Ok(so)
+            Ok(ended)
         })
         .await?;
-        expired += 1;
-        // Releasing the stock: cancel the unpaid order (its own transaction; a delivered or
-        // invoiced order refuses and stays for staff to settle).
-        if let (Some(so), Some(store)) = (order, store)
+        followed += 1;
+        if let (true, Some(store)) = (ended, store)
             && store.cancel_unpaid_orders
             && let Err(e) = cancel_unpaid(k, ctx, so).await
         {
             tracing::info!(%so, "unpaid web order left open: {e}");
         }
     }
-    Ok(expired)
+    Ok(followed)
 }
 
-async fn cancel_unpaid(k: &Kernel, ctx: &Ctx, so: Uuid) -> Result<()> {
+/// Cancels a web order nobody paid, releasing its stock: only after reading its payments from Payments under the
+/// order's lock (none live, none taken) and when the card paid nothing (rule 3: never from Commerce's own state). A
+/// delivered or invoiced order refuses and stays for staff to settle.
+pub(crate) async fn cancel_unpaid(k: &Kernel, ctx: &Ctx, so: Uuid) -> Result<()> {
     with_retry(|| async {
         let mut tx = k.db.tenant_tx(ctx.tenant).await?;
         let order = k.get_tx(ctx, &mut tx, "SalesOrder", so, true).await?;
-        // Still waiting: no payment arrived and no newer request is open in the meantime.
-        let (open, by_card, by_other): (bool, Decimal, Decimal) = sqlx::query_as(
-            "select coalesce(bool_or(status = 'Initiated'), false), coalesce(sum(amount) filter (where status = 'Paid' and gateway = $3), 0), \
-             coalesce(sum(amount) filter (where status = 'Paid' and gateway <> $3), 0) from e_payment_request where tenant_id = $1 and sales_order = $2 and docstatus = 1",
-        )
-        .bind(ctx.tenant)
-        .bind(so)
-        .bind(crate::gift_card::GIFT_CARD)
-        .fetch_one(&mut *tx)
-        .await?;
-        if open || d(&order, "docstatus") != Decimal::ONE || by_other > Decimal::ZERO || (by_card.is_zero() && s(&order, "commerce_payment_status") == Some("Paid")) {
+        let pays = crate::payments::of_order(k, ctx, &mut tx, so).await?;
+        let by_card = d(&order, "commerce_paid_by_card");
+        if pays.iter().any(|p| p.live() || p.taken() > Decimal::ZERO) || d(&order, "docstatus") != Decimal::ONE {
             tx.rollback().await?;
             return Ok(());
         }
         if by_card > Decimal::ZERO {
-            // An order a gift card paid part of at checkout (invoiced then, by an earlier release): the card
-            // gets its value back, which cancels the order.
+            // An order a gift card paid part of at checkout: the card gets its value back, which cancels the order.
             let ent = k.entity(ctx, "OrderRefund")?;
             let mut hc = ferrum_kernel::HookCtx { kernel: k, ctx, tx: &mut tx, entity: &ent };
             crate::refund::cancel_order(&mut hc, &order, None, None, true).await?;
