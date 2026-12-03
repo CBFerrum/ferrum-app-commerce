@@ -52,7 +52,7 @@
         - {name: amount, type: data, label: Amount Received, required: true, description: "The amount requested: another amount is refunded, not booked"}
         - {name: currency, type: link, to: Currency, label: Currency, required: true}
         - {name: gateway_reference, type: data, label: Gateway Reference, description: "The payment's reference at the gateway or bank"}
-      contract: {agent: {money: {amount: params.amount, currency: params.currency}, destructive: false, decides: false}}
+      contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}}
     - name: mark_failed
       label: Mark Failed
       docstatus: [1]
@@ -76,7 +76,7 @@
         effect: transactional_action
         returns: {type: object, properties: {refund: {type: string, format: uuid}, amount: {type: string}}}
         completion: "A refund in state Requested for part or all of a paid request, committed with this receipt; a person approves it and the gateway sends the money after the commit"
-        agent: {money: {amount: params.amount, currency: doc.currency}, destructive: false, decides: false}
+        agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}
   list: {columns: [number, order_number, gateway, amount, status], sort: created_at desc}
 
 - name: PaymentException
