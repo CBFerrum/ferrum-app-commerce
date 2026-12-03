@@ -78,6 +78,26 @@
     - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", confirm: "Send this money back? Payments carries it out.", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
     - {name: decline, label: Decline, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", params: [{name: note, label: Why, type: text}], contract: {agent: {money: false, destructive: false, decides: true}}}
     - {name: mark_refunded, label: Refunded Another Way, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Approved' || doc.status == 'Refund Failed'", params: [{name: refund_reference, label: Reference, type: data}, {name: note, label: How it was refunded, type: text, required: true}], contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
+    # The desk's refund dialog: what may come back and what a choice comes to. Only ever run as a dry run (the desk's
+    # route); called for real it changes nothing either, its figures come from savepoints it rolls back.
+    - name: plan
+      label: Work Out a Refund
+      collection: true
+      permission: create
+      hidden: true
+      params:
+        - {name: sales_order, label: Order, type: link, to: SalesOrder, required: true}
+        - {name: kind, label: Kind, type: select, options: [Return, Cancellation]}
+        - {name: include_shipping, label: Refund the Delivery Charge Too, type: check}
+        - {name: lines, label: Lines, type: list, max_items: 200, fields: [
+            {name: sales_order_line, label: Order Line, type: data, required: true},
+            {name: qty, label: Quantity, type: decimal, required: true},
+            {name: restock, label: Restock, type: check}]}
+      contract:
+        effect: transactional_action
+        returns: {type: object}
+        completion: "Nothing is kept: it is only ever run as a dry run, which answers what the refund would be"
+        agent: {money: false, destructive: false, decides: false}
     - {name: post_books, label: Post to the Books, permission: write, condition: "doc.status == 'Refunded' && !doc.booked", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}}}
   list: {columns: [number, order_number, kind, amount, status], sort: created_at desc}
 

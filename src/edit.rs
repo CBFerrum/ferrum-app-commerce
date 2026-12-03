@@ -355,34 +355,6 @@ fn lines_view(order: &Doc, store: &Store) -> Value {
     )
 }
 
-/// What the desk's change would do, saved or not: the save's own work, in a transaction that is thrown away,
-/// so the preview and the save cannot disagree. The lines as priced (promotions again, tax and delivery for
-/// where it goes), the difference and what happens to it.
-pub async fn preview(k: &Kernel, user: &Ctx, body: &Map<String, Value>) -> Result<Value> {
-    user.require("SalesOrder", Action::Read)?;
-    let so_id =
-        body.get("sales_order").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::field("sales_order", "is required"))?;
-    let mut tx = k.db.tenant_tx(user.tenant).await?;
-    let ent = k.entity(user, "SalesOrder")?;
-    let mut hc = HookCtx { kernel: k, ctx: user, tx: &mut tx, entity: &ent };
-    let out = async {
-        let so = get(hc.kernel, hc.ctx, hc.tx, "SalesOrder", so_id).await?;
-        let mut params = Value::Object(body.clone());
-        params["notify"] = json!("No");
-        let mut out = web_update_items(&mut hc, &so, &params).await?;
-        // What the save would make is not there to point at.
-        if let Some(m) = out.as_object_mut() {
-            m.insert("payment".into(), Value::Null);
-            m.insert("refund".into(), Value::Null);
-            m.insert("preview".into(), json!(true));
-        }
-        Ok(out)
-    }
-    .await;
-    tx.rollback().await?;
-    out
-}
-
 /// Delivery priced again after an order's lines or address changed: by the rule it was priced by (or the one
 /// that now applies), for the goods it now holds (their value after discounts and their weight) and the place
 /// it now goes. Left alone when the order was priced by no rule, when no rule is enabled any more, or when

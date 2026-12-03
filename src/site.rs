@@ -11,7 +11,7 @@ use crate::catalog::{self, Listing, Sort, decimal_param};
 use crate::checkout;
 use crate::erp::customers_of;
 use crate::store::Store;
-use crate::{cart, edit, orders, refund, subscriptions, token};
+use crate::{cart, orders, subscriptions, token};
 use async_trait::async_trait;
 use ferrum_domain::util::{id, s};
 use ferrum_kernel::capability::{Invocation, Receipt};
@@ -415,14 +415,28 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
             pay(k, r, &body, None).await
         }
         // The store's people, at the desk: what may come back on an order, and what a choice comes to.
+        // The desk's previews run the declared operation itself as a dry run: the caller's own rights, conditions and
+        // declared params, in a transaction always rolled back, with no receipt, event, job or message.
         ("POST", ["desk", "refund-plan"]) => {
             let user = r.desk()?;
-            ok(refund::plan(k, user, &r.ctx, &r.body()?).await?)
+            let inv = Invocation::new("commerce.order_refund.plan", json!({"params": Value::Object(r.body()?)})).dry_run();
+            ok(k.invoke(user, inv).await?.result)
         }
         // What the desk's change of an order would do, worked out by the save's own code and thrown away.
         ("POST", ["desk", "change-preview"]) => {
             let user = r.desk()?;
-            ok(edit::preview(k, user, &r.body()?).await?)
+            let mut body = r.body()?;
+            let so = body.remove("sales_order").and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| Error::field("sales_order", "is required"))?;
+            body.insert("notify".into(), json!("No"));
+            let inv = Invocation::new("commerce.sales_order.web_update_items", json!({"id": so, "params": Value::Object(body)})).dry_run();
+            let mut out = k.invoke(user, inv).await?.result;
+            // What the save would make is not there to point at.
+            if let Some(m) = out.as_object_mut() {
+                m.insert("payment".into(), Value::Null);
+                m.insert("refund".into(), Value::Null);
+                m.insert("preview".into(), json!(true));
+            }
+            ok(out)
         }
         // Who the storefront knows the shopper as: what its header shows ("Your account", or their name and Sign out).
         // Public pages are the same for everyone, so the script asks.
