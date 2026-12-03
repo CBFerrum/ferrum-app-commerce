@@ -1,5 +1,5 @@
 package: commerce_subscriptions
-version: 0.1.0
+version: 0.2.0
 label: Store Subscriptions
 description: Subscriptions sold in the online store - a website item sold as a Finance plan, the web order paying the first period, each renewal invoice paid through the store's payment methods, and the customer's own subscriptions in the portal.
 depends: [commerce, finance]

@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (0.21.0)
+## 0.21.0
 
-Needs Payments 0.3.1 or later (it is now required), ERP 0.34.0 or later.
+Needs Payments 0.3.1 or later (it is now required), ERP 0.34.0 or later. Package `commerce` 0.7.0; Store Subscriptions 0.2.0 (Finance 0.14 or later).
 
 - **A web order is paid through Payments (M1a).** Checkout asks the Payments app for the order's payment on the store
   method's payment account; Payments takes and books the money; one sink reads the payment back on each of Payments'

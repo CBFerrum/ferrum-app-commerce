@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.20.1-be185d?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.21.0-be185d?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -39,7 +39,7 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 
 | | |
 |---|---|
-| **Version** | 0.20.1 (packages: `commerce` 0.6.3, Store Subscriptions connector 0.1.0, Phone Check connector 0.1.0) |
+| **Version** | 0.21.0 (packages: `commerce` 0.7.0, Store Subscriptions connector 0.2.0, Phone Check connector 0.1.0) |
 | **Kind** | Its own interface at `/commerce/` (today, orders desk, returns, money, stock alerts, variants, storefront words) plus a server-rendered storefront and Ferrum's standard lists and forms |
 | **What it adds** | 27 entities (12 records and 15 line tables), 5 roles, 5 reports, 16 message templates, 1 menu, 2 create shortcuts |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; ERP `>=0.34.0` (installing Commerce installs ERP) |

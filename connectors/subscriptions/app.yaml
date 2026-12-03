@@ -3,7 +3,7 @@
 # own. Offered where both are installed.
 id: commerce-subscriptions
 name: Store Subscriptions
-version: 0.1.0
+version: 0.2.0
 publisher: cbferrum
 summary: Sell subscription plans in the online store, with renewals paid online and customers managing their own
 categories: [commerce, finance]
