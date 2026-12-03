@@ -4820,6 +4820,12 @@ async fn site_session() {
         }
         let desk = t.call(Some(&manager), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
         assert!(!matches!(desk, Err(Error::Forbidden(_)) | Err(Error::Unauthorized(_))), "the desk's own member gets past the guard: {desk:?}");
+        // The same desk member's session on the store's host is the customer self (`outside`): the desk refuses it even
+        // though the person holds the desk's rights (the rights alone would let it through).
+        let mut on_the_store = manager.clone();
+        on_the_store.outside = true;
+        let refused = t.call(Some(&on_the_store), "POST", route, &[], Some(json!({"sales_order": Uuid::now_v7().to_string()}))).await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "{route} refuses a session on the store's host: {refused:?}");
     }
 
     // ───────────── the public pages are the same for everyone ─────────────
