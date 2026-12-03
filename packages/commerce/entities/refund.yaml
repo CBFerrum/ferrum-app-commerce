@@ -29,7 +29,7 @@
   title_field: order_number
   numbering: {template: "REFUND-{YYYY}-{seq:5}"}
   search_fields: [order_number, refund_reference]
-  description: "Money sent back for a web order: goods that came back (a return: the goods go back into stock and the invoice is credited) or an order cancelled before it shipped; or part of a payment of an invoice, as another app decides (a booking's deposit). A person approves it, the gateway the money came through carries it out, and the books follow."
+  description: "Money sent back for a web order: goods that came back (a return: the goods go back into stock and the invoice is credited) or an order cancelled before it shipped; or part of a payment of an invoice, as another app decides (a booking's deposit). A person approves it and the Payments app gives the money back from the payment it took, and books it."
   agent: {money: false, decides: false, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
@@ -47,9 +47,9 @@
     - {name: destination, type: select, options: [Original Payment, Store Credit], default: Original Payment, read_only: true, description: "Where it goes: back to the payment, or as store credit (a new code sent to the shopper)"}
     - {name: restocking_fee_percent, type: percent, default: 0, read_only: true, description: "Kept from what the credit note credits"}
     - {name: return_request, type: link, to: ReturnRequest, read_only: true, no_copy: true}
-    - {name: payment_request, type: link, to: PaymentRequest, read_only: true}
-    - {name: gateway, type: data, read_only: true, max_length: 40, in_list: true, in_filter: true}
-    - {name: payment_reference, type: data, read_only: true, max_length: 200, description: "The gateway's own reference for the payment being refunded"}
+    - {name: payment, type: data, max_length: 36, read_only: true, label: Payment, description: "The payment (Payments) it gives back from"}
+    - {name: payments_refund, type: data, max_length: 36, read_only: true, in_filter: true, label: Refund in Payments}
+    - {name: payments_refund_status, type: data, max_length: 20, read_only: true, label: Payments Says}
     - {name: currency, type: link, to: Currency, read_only: true}
     - {name: currency_code, type: data, read_only: true, max_length: 3}
     - {name: amount, type: currency, currency: currency, read_only: true, in_list: true, description: "What goes back to the shopper: worked out by the server"}
@@ -65,7 +65,6 @@
     - {name: booking_error, type: text, read_only: true, max_length: 2000, no_copy: true}
     - {name: delivery_note, type: link, to: DeliveryNote, read_only: true, no_copy: true}
     - {name: credit_note, type: link, to: SalesInvoice, read_only: true, no_copy: true}
-    - {name: journal_entry, type: link, to: JournalEntry, read_only: true, no_copy: true}
     - {name: payment_entry, type: link, to: PaymentEntry, read_only: true, no_copy: true, description: "A refund onto the gift card that paid: the payment that loads it again"}
   indexes: [[sales_order, status]]
   rules:
@@ -73,16 +72,14 @@
   form:
     - {label: Refund, fields: [sales_order, order_number, customer, kind, reason, note, status, amount, currency_code]}
     - {label: Goods, fields: [lines, include_shipping, notify_customer]}
-    - {label: Payment, fields: [payment_request, gateway, payment_reference, requested_by, approved_by, approved_at, refund_reference, refunded_at, refund_error, decision_note]}
-    - {label: Books, collapsible: true, fields: [booked, booking_error, delivery_note, credit_note, journal_entry, payment_entry]}
+    - {label: Payment, fields: [payment, payments_refund, payments_refund_status, requested_by, approved_by, approved_at, refund_reference, refunded_at, refund_error, decision_note]}
+    - {label: Books, collapsible: true, fields: [booked, booking_error, delivery_note, credit_note, payment_entry]}
   actions:
-    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", confirm: "Send this money back? The gateway the order was paid with carries it out.", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
+    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", confirm: "Send this money back? Payments carries it out.", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
     - {name: decline, label: Decline, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", params: [{name: note, label: Why, type: text}], contract: {agent: {money: false, destructive: false, decides: true}}}
     - {name: mark_refunded, label: Refunded Another Way, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Approved' || doc.status == 'Refund Failed'", params: [{name: refund_reference, label: Reference, type: data}, {name: note, label: How it was refunded, type: text, required: true}], contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
-    - {name: refund_done, label: Refund Done, permission: write, hidden: true}
-    - {name: refund_failed, label: Refund Failed, permission: write, hidden: true}
     - {name: post_books, label: Post to the Books, permission: write, condition: "doc.status == 'Refunded' && !doc.booked", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}}}
-  list: {columns: [number, order_number, kind, amount, gateway, status], sort: created_at desc}
+  list: {columns: [number, order_number, kind, amount, status], sort: created_at desc}
 
 - name: ReturnRequestLine
   label: Return Request Line

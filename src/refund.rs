@@ -6,17 +6,17 @@
 //! goes back and the order is cancelled).
 //!
 //! The server works out what goes back (`amount`), by making the credit note and reading what it
-//! comes to, and never takes the figure from the caller. A person approves it; the gateway the order
-//! was paid with carries it out and reports back (`refund_done` / `refund_failed`), and it can never
-//! approve one; a person who refunded the money some other way says so (`mark_refunded`). Only once
-//! the money is out do the books follow: stock returned by a return delivery note, the invoice
-//! credited, the money posted out of the bank against what the credit note left owing. If the books
-//! refuse (a closed period, a missing account) the refund stays `Refunded`, because the money has
-//! gone, and says why; `post_books` tries again once someone has put that right.
+//! comes to, and never takes the figure from the caller. A person at a screen approves it; the books of the
+//! goods come first (stock returned by a return delivery note, the invoice credited), then the Payments app
+//! gives the money back from the payment it took (`payments.payment_intent.refund`, design S1 M1b) and books
+//! it, settling the credit note; its events, read back, finish the refund (`follow_refund`). A gift card's
+//! part goes back onto the card (ERP's stored value) and store credit onto a new card, as before. If the books
+//! refuse (a closed period, a missing account) the refund says why; `post_books` tries again once someone has
+//! put that right.
 
-use crate::gift_card::GIFT_CARD;
-use crate::payment::{PLUGIN_DOMAIN, param_text, refresh_order};
-use crate::store::{Store, is_offline, notify_managers};
+use crate::payment::{param_text, refresh_order};
+use crate::payments::{self, Pay};
+use crate::store::{Store, notify_managers};
 use async_trait::async_trait;
 use ferrum_app_erp::ledger;
 use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set, sys};
@@ -26,38 +26,35 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-/// What refunds hold of one payment request (a payment's refunds have no order).
-async fn held_payment(tx: &mut Tx, tenant: Uuid, pr: Uuid, except: Option<Uuid>) -> Result<Decimal> {
+/// What Commerce's own refunds hold of one payment (Payments' `refund_reserved` is the truth; this second sum keeps
+/// two of Commerce's refunds of one order, under the order's lock, from both counting the same room).
+async fn held_payment(tx: &mut Tx, tenant: Uuid, payment: Uuid, except: Option<Uuid>) -> Result<Decimal> {
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select coalesce(sum(amount), 0) from e_order_refund where tenant_id = $1 and payment_request = $2 and status in {HOLDING} and id is distinct from $3"
+        "select coalesce(sum(amount), 0) from e_order_refund where tenant_id = $1 and payment = $2 and status in {HOLDING} and id is distinct from $3"
     )))
     .bind(tenant)
-    .bind(pr)
+    .bind(payment.to_string())
     .bind(except)
     .fetch_one(&mut **tx)
     .await?)
 }
 
-/// Asks for `amount` of a paid payment request to go back, as the app that took it decides (a
-/// booking's deposit by its cancellation terms), against `credit_note` when the app credited the
-/// invoice. A person still approves it and the gateway carries it out, as for an order's refund.
-pub(crate) async fn refund_payment(k: &Kernel, ctx: &Ctx, tx: &mut Tx, pr: Uuid, amount: Decimal, credit_note: Option<Uuid>, note: &str) -> Result<Doc> {
-    let sctx = sys(ctx);
-    let request = k.get_tx(&sctx, tx, "PaymentRequest", pr, true).await?;
-    if s(&request, "status") != Some("Paid") {
-        return Err(Error::invalid("only a paid request's money goes back"));
-    }
-    let invoice = id(&request, "sales_invoice").ok_or_else(|| Error::invalid("an order's payment is refunded with a return or a cancellation of the order"))?;
-    let code = s(&request, "currency_code").unwrap_or_default().to_string();
-    check_cap(d(&request, "amount"), held_payment(tx, ctx.tenant, pr, None).await?, amount, &code)?;
-    let refund = json!({
-        "company": s(&request, "company"), "sales_invoice": invoice.to_string(), "order_number": s(&request, "order_number"),
-        "customer": s(&request, "customer"), "kind": "Payment", "note": note, "notify_customer": true,
-        "payment_request": pr.to_string(), "gateway": s(&request, "gateway"), "payment_reference": s(&request, "gateway_reference"),
-        "currency": s(&request, "currency"), "currency_code": code, "amount": money(amount), "requested_by": ctx.email.clone(), "booked": false,
-        "credit_note": credit_note.map(|c| c.to_string()),
-    });
-    k.insert_tx(&sctx, tx, "OrderRefund", refund.as_object().cloned().unwrap_or_default()).await
+/// What refunds hold of an order's gift card part (refunds naming no payment).
+async fn held_card(tx: &mut Tx, tenant: Uuid, so: Uuid, except: Option<Uuid>) -> Result<Decimal> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select coalesce(sum(amount), 0) from e_order_refund where tenant_id = $1 and sales_order = $2 and payment is null and status in {HOLDING} \
+         and id is distinct from $3"
+    )))
+    .bind(tenant)
+    .bind(so)
+    .bind(except)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// A refund of a gift card's part: it names no payment of Payments.
+fn is_card(doc: &Doc) -> bool {
+    id(doc, "payment").is_none()
 }
 
 /// The refunds that hold part of an order's payment: asked for, approved, failed or done.
@@ -205,32 +202,41 @@ async fn delivery_rooms(tx: &mut Tx, tenant: Uuid, so: Uuid, line: Uuid) -> Resu
     .await
 }
 
-/// The payment being sent back: the order's paid request and its booked payment entry. Of an order
-/// paid two ways, a gift card's first while it has room left (money goes back where it came from,
-/// the card before the rest), then the latest.
-async fn paid_payment(hc: &mut HookCtx<'_>, so: Uuid) -> Result<(Doc, Doc)> {
-    let found: Vec<(Uuid, Decimal)> = sqlx::query_as(
-        "select r.id, r.amount from e_payment_request r join e_payment_entry p on p.tenant_id = r.tenant_id and p.id = r.payment_entry \
-         where r.tenant_id = $1 and r.sales_order = $2 and r.status = 'Paid' and r.docstatus = 1 and p.docstatus = 1 \
-         order by r.gateway = $3 desc, r.paid_at desc nulls last, r.created_at desc",
-    )
-    .bind(hc.ctx.tenant)
-    .bind(so)
-    .bind(GIFT_CARD)
-    .fetch_all(&mut **hc.tx)
-    .await?;
-    let mut request = found.first().map(|f| f.0);
-    for (r, amount) in &found {
-        if *amount > held_payment(hc.tx, hc.ctx.tenant, *r, None).await? {
-            request = Some(*r);
-            break;
-        }
+/// Where an order's money goes back from: a gift card's part (its receipt), or one payment of Payments.
+#[derive(Clone)]
+enum Source {
+    Card { entry: Uuid, paid: Decimal },
+    Pay(Pay),
+}
+
+/// The order's sources of money, a gift card's first (money goes back where it came from, the card before the
+/// rest), then its payments newest first; each with what it took and what is held of it, read now.
+async fn sources(hc: &mut HookCtx<'_>, so: &Doc, except: Option<Uuid>) -> Result<Vec<(Source, Decimal, Decimal)>> {
+    let so_id = id(so, "id").ok_or_else(|| Error::internal("order without id"))?;
+    let mut out = Vec::new();
+    let card = d(so, "commerce_paid_by_card");
+    if card > Decimal::ZERO
+        && let Some(entry) = id(so, "commerce_card_entry")
+    {
+        let held = held_card(hc.tx, hc.ctx.tenant, so_id, except).await?;
+        out.push((Source::Card { entry, paid: card }, card, held));
     }
-    let request = request.ok_or_else(|| Error::invalid("this order has no payment to send back"))?;
-    let pr = get(hc.kernel, hc.ctx, hc.tx, "PaymentRequest", request).await?;
-    let pe = id(&pr, "payment_entry").ok_or_else(|| Error::invalid("this order has no payment to send back"))?;
-    let pe = get(hc.kernel, hc.ctx, hc.tx, "PaymentEntry", pe).await?;
-    Ok((pr, pe))
+    for p in payments::of_order(hc.kernel, hc.ctx, hc.tx, so_id).await? {
+        if p.taken() <= Decimal::ZERO {
+            continue;
+        }
+        // Payments' reservation and Commerce's own, whichever holds more.
+        let held = p.reserved.max(held_payment(hc.tx, hc.ctx.tenant, p.id, except).await?);
+        out.push((Source::Pay(p.clone()), p.taken(), held));
+    }
+    Ok(out)
+}
+
+/// The source a new refund of `so` gives back from: the first with room left, else the first.
+async fn paid_payment(hc: &mut HookCtx<'_>, so: &Doc) -> Result<(Source, Decimal, Decimal)> {
+    let all = sources(hc, so, None).await?;
+    let first = all.first().cloned().ok_or_else(|| Error::invalid("this order has no payment to send back"))?;
+    Ok(all.into_iter().find(|(_, paid, held)| paid > held).unwrap_or(first))
 }
 
 /// Whether an order has begun to go out: delivered, or invoiced other than at checkout for a gift card.
@@ -239,31 +245,35 @@ fn started(so: &Doc) -> bool {
     rows(so, "items").iter().any(|l| d(l, "delivered_qty") > Decimal::ZERO || (!card_invoiced && d(l, "billed_qty") > Decimal::ZERO))
 }
 
-/// How many ways an order was paid (a gift card and a gateway are two).
-async fn payments_made(tx: &mut Tx, tenant: Uuid, so: Uuid) -> Result<i64> {
-    Ok(sqlx::query_scalar("select count(*) from e_payment_request where tenant_id = $1 and sales_order = $2 and status = 'Paid' and docstatus = 1")
-        .bind(tenant)
-        .bind(so)
-        .fetch_one(&mut **tx)
-        .await?)
+/// How many ways an order was paid that hold money now (a gift card and a payment are two).
+async fn payments_made(hc: &mut HookCtx<'_>, so: &Doc) -> Result<usize> {
+    Ok(sources(hc, so, None).await?.len())
 }
 
-/// Paid payments of an order that no cancellation yet asks to send back.
-async fn unclaimed_payments(tx: &mut Tx, tenant: Uuid, so: Uuid) -> Result<i64> {
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select count(*) from e_payment_request r where r.tenant_id = $1 and r.sales_order = $2 and r.status = 'Paid' and r.docstatus = 1 \
-         and not exists (select 1 from e_order_refund f where f.tenant_id = r.tenant_id and f.payment_request = r.id and f.kind = 'Cancellation' and f.status in {HOLDING})"
+/// Sources of an order's money that no cancellation yet asks to send back.
+async fn unclaimed_payments(hc: &mut HookCtx<'_>, so: &Doc) -> Result<usize> {
+    let so_id = id(so, "id").unwrap_or_default();
+    let claimed: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select payment from e_order_refund where tenant_id = $1 and sales_order = $2 and kind = 'Cancellation' and status in {HOLDING}"
     )))
-    .bind(tenant)
-    .bind(so)
-    .fetch_one(&mut **tx)
-    .await?)
+    .bind(hc.ctx.tenant)
+    .bind(so_id)
+    .fetch_all(&mut **hc.tx)
+    .await?;
+    let all = sources(hc, so, None).await?;
+    Ok(all
+        .iter()
+        .filter(|(src, _, _)| match src {
+            Source::Card { .. } => !claimed.iter().any(Option::is_none),
+            Source::Pay(p) => !claimed.iter().any(|c| c.as_deref() == Some(p.id.to_string().as_str())),
+        })
+        .count())
 }
 
-/// The cancellations of an order other than `this` that are not finished: (id, gateway, status).
+/// The cancellations of an order other than `this` that are not finished: (id, payment or "" for a card's, status).
 async fn sibling_cancellations(tx: &mut Tx, tenant: Uuid, so: Uuid, this: Uuid) -> Result<Vec<(Uuid, String, String)>> {
     Ok(sqlx::query_as(
-        "select id, coalesce(gateway, ''), status from e_order_refund where tenant_id = $1 and sales_order = $2 and kind = 'Cancellation' and id <> $3 \
+        "select id, coalesce(payment, ''), status from e_order_refund where tenant_id = $1 and sales_order = $2 and kind = 'Cancellation' and id <> $3 \
          and status in ('Requested', 'Approved', 'Refund Failed', 'Refunded') order by created_at",
     )
     .bind(tenant)
@@ -488,15 +498,18 @@ async fn plan_in(hc: &mut HookCtx<'_>, so_id: Uuid, asked: &[Asked], shipping: b
     if d(&so, "docstatus") != Decimal::ONE {
         return nothing("This order was cancelled.");
     }
-    let (pr, _) = match paid_payment(hc, so_id).await {
+    let (source, paid, already) = match paid_payment(hc, &so).await {
         Ok(p) => p,
         Err(Error::Invalid(_)) => return nothing("Nothing has been paid on this order, so there is no money to send back."),
         Err(e) => return Err(e),
     };
     let store = Store::load(hc.kernel, hc.ctx, hc.tx).await?;
-    let pr_id = id(&pr, "id").unwrap_or_default();
-    let (paid, already) = (d(&pr, "amount"), held_payment(hc.tx, tenant, pr_id, None).await?);
-    let code = s(&pr, "currency_code").unwrap_or_default().to_string();
+    let code = store.currency_code.clone();
+    let gateway = s(&so, "commerce_payment_method").unwrap_or_default().to_string();
+    let (label, number, offline) = match &source {
+        Source::Card { .. } => (Some(crate::gift_card::GIFT_CARD.to_string()), None, false),
+        Source::Pay(p) => (store.method(&gateway).map(|m| m.label.clone()), Some(p.number.clone()), store.method(&gateway).is_some_and(|m| m.offline())),
+    };
     let claimed = claims(hc.tx, tenant, so_id, None).await?;
     let lines: Vec<Value> = rows(&so, "items")
         .iter()
@@ -512,7 +525,7 @@ async fn plan_in(hc: &mut HookCtx<'_>, so_id: Uuid, asked: &[Asked], shipping: b
         Some(item) => invoice_rooms(hc.tx, tenant, so_id, None, Some(item)).await?.first().map(|r| r.qty > Decimal::ZERO).unwrap_or(false),
         None => false,
     };
-    let can_cancel = !started(&so) && unclaimed_payments(hc.tx, tenant, so_id).await? > 0;
+    let can_cancel = !started(&so) && unclaimed_payments(hc, &so).await? > 0;
     let estimate = if cancel {
         json!({"amount": money(if can_cancel { paid } else { Decimal::ZERO }), "errors": if can_cancel { json!([]) } else { json!(["Part of this order was delivered or invoiced, or its payment is already being sent back."]) }})
     } else if asked.is_empty() {
@@ -531,8 +544,8 @@ async fn plan_in(hc: &mut HookCtx<'_>, so_id: Uuid, asked: &[Asked], shipping: b
     Ok(json!({
         "payable": true,
         "currency": code,
-        "payment": {"gateway": s(&pr, "gateway"), "label": store.method(s(&pr, "gateway").unwrap_or_default()).map(|m| m.label.clone()), "reference": s(&pr, "gateway_reference"),
-                    "paid": money(paid), "held": money(already), "refundable": money((paid - already).max(Decimal::ZERO)), "offline": is_offline(s(&pr, "gateway").unwrap_or_default())},
+        "payment": {"gateway": gateway, "label": label, "number": number,
+                    "paid": money(paid), "held": money(already), "refundable": money((paid - already).max(Decimal::ZERO)), "offline": offline},
         "cancel": {"allowed": can_cancel},
         "lines": lines,
         "shipping": {"available": charge},
@@ -557,9 +570,9 @@ async fn work_out(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
     if d(&so, "docstatus") != Decimal::ONE {
         return Err(Error::field("sales_order", "this order was cancelled"));
     }
-    let (pr, _) = paid_payment(hc, so_id).await?;
-    let code = s(&pr, "currency_code").unwrap_or_default().to_string();
-    let already = held_payment(hc.tx, hc.ctx.tenant, id(&pr, "id").unwrap_or_default(), None).await?;
+    let (source, paid, already) = paid_payment(hc, &so).await?;
+    let store = Store::load(hc.kernel, &sys(hc.ctx), hc.tx).await?;
+    let code = store.currency_code.clone();
     let amount = match s(doc, "kind") {
         Some("Cancellation") => {
             if started(&so) {
@@ -567,15 +580,15 @@ async fn work_out(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             }
             // An order paid two ways (a gift card and another) is cancelled by one refund for each, which only the
             // order's own Cancel Web Order asks for: the form asks for one payment's.
-            if !hc.ctx.is_system && payments_made(hc.tx, hc.ctx.tenant, so_id).await? > 1 {
+            if !hc.ctx.is_system && payments_made(hc, &so).await? > 1 {
                 return Err(Error::field("kind", "this order was paid two ways: cancel it with Cancel Web Order on the order, which sends each payment back"));
             }
-            if unclaimed_payments(hc.tx, hc.ctx.tenant, so_id).await? == 0 {
+            if unclaimed_payments(hc, &so).await? == 0 {
                 return Err(Error::invalid("this payment is already being sent back"));
             }
             set(doc, "lines", Value::Array(vec![]));
             set(doc, "include_shipping", false);
-            d(&pr, "amount")
+            paid - already
         }
         _ => {
             let asked: Vec<Asked> = asked_lines(doc);
@@ -586,14 +599,20 @@ async fn work_out(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             amount
         }
     };
-    check_cap(d(&pr, "amount"), already, amount, &code)?;
+    // Payments holds the truth of what the payment took and what refunds already hold (read above).
+    check_cap(paid, already, amount, &code)?;
     set(doc, "company", s(&so, "company").unwrap_or_default());
     set(doc, "order_number", s(&so, "number").unwrap_or_default());
     set(doc, "customer", json!(s(&so, "customer")));
-    set(doc, "payment_request", s(&pr, "id").unwrap_or_default());
-    set(doc, "gateway", s(&pr, "gateway").unwrap_or_default());
-    set(doc, "payment_reference", json!(s(&pr, "gateway_reference")));
-    set(doc, "currency", json!(s(&pr, "currency")));
+    set(
+        doc,
+        "payment",
+        json!(match &source {
+            Source::Pay(p) => Some(p.id.to_string()),
+            Source::Card { .. } => None,
+        }),
+    );
+    set(doc, "currency", json!(s(&so, "currency")));
     set(doc, "currency_code", code);
     set(doc, "amount", money(amount));
     set(doc, "requested_by", hc.ctx.email.clone());
@@ -605,7 +624,7 @@ async fn work_out(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
 impl DocHook for OrderRefundHook {
     async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
         // Worked out once, when it is asked for; after that the server's figures stand.
-        if id(doc, "payment_request").is_some() {
+        if s(doc, "currency_code").is_some() {
             return Ok(());
         }
         if s(doc, "kind") == Some("Payment") {
@@ -656,36 +675,60 @@ impl DocHook for OrderRefundHook {
         Ok(Some(match name {
             "approve_refund" => {
                 person(hc)?;
+                // A refund is approved by a person at a screen (S1 2.6.2): Payments trusts Commerce's approval only
+                // under its grant. The shopper's automatic cancellation (the system, `cancel_auto`) is the one path
+                // without a person, and Payments honours it only under that grant.
+                if !hc.ctx.is_system && !hc.ctx.at_screen() {
+                    return Err(Error::Forbidden("a refund is approved by a person at a screen".into()));
+                }
                 if !matches!(status.as_str(), "Requested" | "Refund Failed") {
                     return Err(Error::Conflict(format!("this refund is {status}")));
                 }
-                // Another refund may have been asked for since: the payment must still hold this one.
-                let pr_id = id(doc, "payment_request").ok_or_else(|| Error::internal("refund without payment"))?;
-                let pr = get(hc.kernel, hc.ctx, hc.tx, "PaymentRequest", pr_id).await?;
-                let already = held_payment(hc.tx, hc.ctx.tenant, pr_id, Some(refund)).await?;
-                check_cap(d(&pr, "amount"), already, d(doc, "amount"), s(doc, "currency_code").unwrap_or_default())?;
+                let so = match id(doc, "sales_order") {
+                    Some(so) => hc.kernel.get_tx(&sctx, hc.tx, "SalesOrder", so, true).await?,
+                    None => return Err(Error::invalid("only a web order's refund is approved here")),
+                };
+                // Another refund may have been asked for since: the source must still hold this one.
+                let room = sources(hc, &so, Some(refund)).await?.into_iter().find(|(src, _, _)| match src {
+                    Source::Card { .. } => is_card(doc),
+                    Source::Pay(p) => id(doc, "payment") == Some(p.id),
+                });
+                let (_, paid, already) = room.ok_or_else(|| Error::invalid("the payment it gives back from holds nothing now"))?;
+                check_cap(paid, already, d(doc, "amount"), s(doc, "currency_code").unwrap_or_default())?;
                 let mut v = Doc::new();
                 set(&mut v, "status", "Approved");
                 set(&mut v, "approved_by", hc.ctx.email.clone());
                 set(&mut v, "approved_at", crate::now_str());
+                set(&mut v, "refund_error", Value::Null);
                 hc.kernel.set_values_tx(&sctx, hc.tx, "OrderRefund", refund, v).await?;
-                // No gateway carries a gift card's refund out: it goes back onto the card now, unless the
-                // order's other payment is still on its way back: that goes through a provider and can fail,
-                // so the card is given its value back only once it has gone (see `finish`).
-                if s(doc, "gateway") == Some(GIFT_CARD) || s(doc, "destination") == Some("Store Credit") {
+                // A gift card's part and store credit go back now (ERP's stored value), unless the order's other
+                // payment is still on its way back: Payments can fail it, so the card waits for it (see `finish`).
+                if is_card(doc) || s(doc, "destination") == Some("Store Credit") {
                     if s(doc, "kind") == Some("Cancellation")
-                        && let Some(so) = id(doc, "sales_order")
-                        && sibling_cancellations(hc.tx, hc.ctx.tenant, so, refund).await?.iter().any(|(_, g, st)| g != GIFT_CARD && st != "Refunded")
+                        && sibling_cancellations(hc.tx, hc.ctx.tenant, id(&so, "id").unwrap_or_default(), refund)
+                            .await?
+                            .iter()
+                            .any(|(_, g, st)| !g.is_empty() && st != "Refunded")
                     {
                         return Ok(Some(json!({"status": "Approved", "waiting": "the order's other payment is being sent back first"})));
                     }
                     let approved = get(hc.kernel, hc.ctx, hc.tx, "OrderRefund", refund).await?;
                     return finish(hc, &approved, None, None).await.map(Some);
                 }
-                json!({"status": "Approved"})
+                // The books of the goods first (return delivery, credit note), then Payments gives the money back.
+                let approved = get(hc.kernel, hc.ctx, hc.tx, "OrderRefund", refund).await?;
+                if s(doc, "kind") != Some("Cancellation") && !b(&approved, "booked") {
+                    try_books(hc, &approved).await?;
+                }
+                let approved = get(hc.kernel, hc.ctx, hc.tx, "OrderRefund", refund).await?;
+                ask_payments(hc, &approved, &so).await?
             }
             "decline" => {
                 person(hc)?;
+                // Asked of Payments already and waiting there for a person: decided there, not here.
+                if id(doc, "payments_refund").is_some() && s(doc, "payments_refund_status") == Some("Requested") {
+                    return Err(Error::invalid("decline it in Payments, where it waits"));
+                }
                 if !matches!(status.as_str(), "Requested" | "Refund Failed") {
                     return Err(Error::Conflict(format!("this refund is {status}")));
                 }
@@ -716,32 +759,11 @@ impl DocHook for OrderRefundHook {
                 if !matches!(status.as_str(), "Requested" | "Approved" | "Refund Failed") {
                     return Err(Error::Conflict(format!("this refund is {status}")));
                 }
+                if matches!(s(doc, "payments_refund_status"), Some("Approved" | "Sent")) {
+                    return Err(Error::invalid("Payments is sending it"));
+                }
                 let note = param_text(params, "note", 2000)?.ok_or_else(|| Error::field("note", "say how it was refunded"))?;
                 finish(hc, doc, param_text(params, "refund_reference", 200)?, Some(note)).await?
-            }
-            "refund_done" | "refund_failed" => {
-                the_gateway(hc.ctx, doc)?;
-                // Repeated by a gateway that did not hear the first answer: no change.
-                if (status == "Refunded" && name == "refund_done") || (status == "Refund Failed" && name == "refund_failed") {
-                    return Ok(Some(json!({})));
-                }
-                if status != "Approved" {
-                    return Err(Error::Conflict(format!("this refund is {status}")));
-                }
-                if name == "refund_done" {
-                    let reference = param_text(params, "refund_reference", 200)?.ok_or_else(|| Error::field("refund_reference", "is required"))?;
-                    finish(hc, doc, Some(reference), None).await?
-                } else {
-                    let mut v = Doc::new();
-                    set(&mut v, "status", "Refund Failed");
-                    set(
-                        &mut v,
-                        "refund_error",
-                        params.get("error").and_then(Value::as_str).unwrap_or("the gateway refused").chars().take(2000).collect::<String>(),
-                    );
-                    hc.kernel.set_values_tx(&sctx, hc.tx, "OrderRefund", refund, v).await?;
-                    json!({"status": "Refund Failed"})
-                }
             }
             "post_books" => {
                 person(hc)?;
@@ -762,22 +784,116 @@ impl DocHook for OrderRefundHook {
     }
 }
 
-/// Refunds are decided by people.
+/// Refunds are decided by people (a customer on the store's site is not the store's person).
 fn person(hc: &HookCtx<'_>) -> Result<()> {
-    if hc.ctx.email.ends_with(PLUGIN_DOMAIN) {
-        return Err(Error::Forbidden("a person decides this, not a plugin".into()));
+    if hc.ctx.outside {
+        return Err(Error::Forbidden("a person at the store decides this".into()));
     }
     Ok(())
 }
 
-/// Only the gateway the order was paid with reports a refund as sent or refused.
-fn the_gateway(ctx: &Ctx, doc: &Doc) -> Result<()> {
-    let gateway = s(doc, "gateway").unwrap_or_default();
-    match ctx.email.strip_suffix(PLUGIN_DOMAIN) {
-        Some(plugin) if plugin == gateway && !is_offline(gateway) => Ok(()),
-        Some(plugin) => Err(Error::Forbidden(format!("plugin '{plugin}' cannot act on refunds of '{gateway}'"))),
-        None => Err(Error::Forbidden("this is reported by the gateway".into())),
+/// The words Payments refuses an app's approval with when no grant covers it: then the refund is asked without it
+/// and waits in Payments for a person.
+fn wants_a_grant(e: &Error) -> bool {
+    matches!(e, Error::Forbidden(m) if m.contains("holds no grant") || m.contains("may decide at most"))
+}
+
+/// Asks Payments to give `doc` back from its payment (Y5), as the person approving it, under the refund's key; the
+/// credit note named so Payments settles it. Without Commerce's grant the same call is made without approval and the
+/// refund waits in Payments; any other refusal leaves it Refund Failed with Payments' words.
+async fn ask_payments(hc: &mut HookCtx<'_>, doc: &Doc, so: &Doc) -> Result<Value> {
+    let sctx = sys(hc.ctx);
+    let refund = id(doc, "id").ok_or_else(|| Error::internal("refund without id"))?;
+    let pay = id(doc, "payment").ok_or_else(|| Error::internal("refund without payment"))?;
+    let number = s(so, "number").unwrap_or_default();
+    let params = |approve: bool| {
+        json!({"amount": money(d(doc, "amount")), "credit_note": s(doc, "credit_note"), "reason": "Requested by Customer",
+               "note": format!("Order {number}: {}", s(doc, "kind").unwrap_or("Return")), "approve": approve})
+    };
+    let handle = crate::keys::handle()?;
+    let first = ferrum_kernel::capability::Invocation::new(payments::REFUND, json!({"id": pay, "params": params(true)})).key(format!("order-refund:{refund}"));
+    let mut waiting = false;
+    let answer = match hc.kernel.call_tx(&handle, hc.ctx, hc.tx, &first).await {
+        Ok(r) => Ok(r.result),
+        Err(e) if wants_a_grant(&e) => {
+            waiting = true;
+            let ask = ferrum_kernel::capability::Invocation::new(payments::REFUND, json!({"id": pay, "params": params(false)}))
+                .key(format!("order-refund:{refund}:ask"));
+            hc.kernel.call_tx(&handle, hc.ctx, hc.tx, &ask).await.map(|r| r.result)
+        }
+        Err(e) => Err(e),
+    };
+    let mut v = Doc::new();
+    let out = match answer {
+        Ok(a) => {
+            set(&mut v, "payments_refund", json!(a.get("refund").and_then(Value::as_str)));
+            set(&mut v, "payments_refund_status", json!(a.get("status").and_then(Value::as_str)));
+            if waiting {
+                set(&mut v, "decision_note", "Waiting for approval in Payments");
+            }
+            json!({"status": "Approved", "payments": a.get("status"), "waiting": waiting.then_some("Waiting for approval in Payments")})
+        }
+        Err(e @ (Error::Invalid(_) | Error::Forbidden(_) | Error::Conflict(_) | Error::Validation(_))) => {
+            let words = explain(&e).chars().take(2000).collect::<String>();
+            set(&mut v, "status", "Refund Failed");
+            set(&mut v, "refund_error", words.clone());
+            json!({"status": "Refund Failed", "error": words})
+        }
+        Err(e) => return Err(e),
+    };
+    hc.kernel.set_values_tx(&sctx, hc.tx, "OrderRefund", refund, v).await?;
+    Ok(out)
+}
+
+/// One of Payments' refund events (`refund_succeeded`, `refund_failed`, `refund_reversed`) about an order, claimed by
+/// the sink: the OrderRefund found by `payments_refund` and locked, Payments' refund READ, the refund followed.
+pub(crate) async fn follow_refund(k: &Kernel, ctx: &Ctx, tx: &mut Tx, payload: &Value) -> Result<()> {
+    let Some(pr) = payload.get("refund").and_then(Value::as_str) else { return Ok(()) };
+    let found: Option<Uuid> = sqlx::query_scalar("select id from e_order_refund where tenant_id = $1 and payments_refund = $2")
+        .bind(ctx.tenant)
+        .bind(pr)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(refund) = found else { return Ok(()) };
+    let doc = k.get_tx(ctx, tx, "OrderRefund", refund, true).await?;
+    let read = k.call_tx(&crate::keys::handle()?, ctx, tx, &ferrum_kernel::capability::Invocation::new(payments::REFUND_READ, json!({"id": pr}))).await?.result;
+    let status = read.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
+    let mut v = Doc::new();
+    set(&mut v, "payments_refund_status", status.clone());
+    k.set_values_tx(ctx, tx, "OrderRefund", refund, v).await?;
+    let ent = k.entity(ctx, "OrderRefund")?;
+    let mut hc = HookCtx { kernel: k, ctx, tx: &mut *tx, entity: &ent };
+    match status.as_str() {
+        "Succeeded" if s(&doc, "status") != Some("Refunded") => {
+            let reference = read.get("provider_ref").and_then(Value::as_str).map(str::to_string);
+            finish(&mut hc, &doc, reference, None).await?;
+        }
+        "Failed" | "Declined" if s(&doc, "status") == Some("Approved") => {
+            let words = read.get("last_refusal").and_then(Value::as_str).unwrap_or("declined in Payments").to_string();
+            failed(&mut hc, &doc, &words).await?;
+        }
+        "Reversed" if s(&doc, "status") == Some("Refunded") => {
+            failed(&mut hc, &doc, "the refund came back").await?;
+            if let Some(so) = id(&doc, "sales_order") {
+                refresh_order(k, ctx, hc.tx, so).await?;
+            }
+        }
+        _ => {}
     }
+    Ok(())
+}
+
+/// The refund did not reach the shopper: Refund Failed with the words, the managers told.
+async fn failed(hc: &mut HookCtx<'_>, doc: &Doc, words: &str) -> Result<()> {
+    let refund = id(doc, "id").ok_or_else(|| Error::internal("refund without id"))?;
+    let mut v = Doc::new();
+    set(&mut v, "status", "Refund Failed");
+    set(&mut v, "refund_error", words.chars().take(2000).collect::<String>());
+    // Approving again asks Payments anew (its earlier refund ended, the amount freed).
+    set(&mut v, "payments_refund", Value::Null);
+    hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "OrderRefund", refund, v).await?;
+    let body = format!("{}: {words}", s(doc, "order_number").unwrap_or_default());
+    notify_managers(hc.tx, hc.ctx.tenant, "A refund could not be sent", Some(&body), "OrderRefund", refund).await
 }
 
 // ───────────────────────────── cancelling an order ─────────────────────────────
@@ -815,8 +931,13 @@ pub async fn cancel_order(hc: &mut HookCtx<'_>, so: &Doc, reason: Option<Uuid>, 
         return Err(Error::invalid("part of this order has been delivered or invoiced: it can no longer be cancelled, the goods can be sent back instead"));
     }
     let sctx = sys(hc.ctx);
-    let to_send = unclaimed_payments(hc.tx, hc.ctx.tenant, so_id).await?;
-    if payments_made(hc.tx, hc.ctx.tenant, so_id).await? == 0 {
+    // Nothing taken but a payment still live: it is voided (M1a) and the order cancelled; one that took money in the
+    // meantime is refunded like any other.
+    for p in payments::of_order(hc.kernel, &sctx, hc.tx, so_id).await?.iter().filter(|p| p.live()) {
+        payments::void(hc.kernel, &sctx, hc.tx, p, "the order was cancelled").await?;
+    }
+    let to_send = unclaimed_payments(hc, so).await?;
+    if payments_made(hc, so).await? == 0 {
         hc.kernel.cancel_tx(&sctx, hc.tx, "SalesOrder", so_id, None).await?;
         return Ok(json!({"cancelled": true, "refunds": []}));
     }
@@ -841,7 +962,7 @@ pub async fn cancel_order(hc: &mut HookCtx<'_>, so: &Doc, reason: Option<Uuid>, 
     let mut out = Vec::new();
     for r in &made {
         let doc = get(hc.kernel, &sctx, hc.tx, "OrderRefund", *r).await?;
-        out.push(json!({"id": r.to_string(), "gateway": s(&doc, "gateway"), "status": s(&doc, "status"), "amount": money(d(&doc, "amount"))}));
+        out.push(json!({"id": r.to_string(), "payment": s(&doc, "payment"), "status": s(&doc, "status"), "amount": money(d(&doc, "amount"))}));
     }
     let after = get(hc.kernel, &sctx, hc.tx, "SalesOrder", so_id).await?;
     Ok(json!({"cancelled": d(&after, "docstatus") == Decimal::TWO, "refunds": out}))
@@ -852,6 +973,10 @@ pub async fn web_cancel(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) -> Resul
     crate::ship::guard(hc, so)?;
     let reason = param_text(params, "reason", 36)?.map(|r| r.parse::<Uuid>().map_err(|_| Error::field("reason", "choose one of the reasons"))).transpose()?;
     let approve = !matches!(param_text(params, "approve", 10)?.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("no"));
+    // Sending the money back now is a person's approval at a screen, as approving the refund itself is.
+    if approve && !hc.ctx.at_screen() {
+        return Err(Error::Forbidden("a refund is approved by a person at a screen: cancel with Send the money back now = No".into()));
+    }
     cancel_order(hc, so, reason, param_text(params, "note", 2000)?, approve).await
 }
 
@@ -873,18 +998,11 @@ async fn finish(hc: &mut HookCtx<'_>, doc: &Doc, reference: Option<String>, note
         set(&mut v, "decision_note", n);
     }
     // Refunded by a person without being approved first: that is the approval.
-    if s(doc, "approved_by").is_none() && !hc.ctx.email.ends_with(PLUGIN_DOMAIN) {
+    if s(doc, "approved_by").is_none() && !hc.ctx.is_system {
         set(&mut v, "approved_by", hc.ctx.email.clone());
         set(&mut v, "approved_at", crate::now_str());
     }
     hc.kernel.set_values_tx(&sctx, hc.tx, "OrderRefund", refund, v).await?;
-    if let Some(pr) = id(doc, "payment_request") {
-        // Locked: two refunds of one payment finishing together each add theirs.
-        let request = hc.kernel.get_tx(&sctx, hc.tx, "PaymentRequest", pr, true).await?;
-        let mut p = Doc::new();
-        set(&mut p, "refunded_amount", money(d(&request, "refunded_amount") + amount));
-        hc.kernel.set_values_tx(&sctx, hc.tx, "PaymentRequest", pr, p).await?;
-    }
     let fresh = get(hc.kernel, hc.ctx, hc.tx, "OrderRefund", refund).await?;
     let failed = try_books(hc, &fresh).await?;
     match id(doc, "sales_order") {
@@ -894,7 +1012,7 @@ async fn finish(hc: &mut HookCtx<'_>, doc: &Doc, reference: Option<String>, note
             let order = get(hc.kernel, hc.ctx, hc.tx, "SalesOrder", so).await?;
             let event = json!({
                 "sales_order": so, "number": s(doc, "order_number"), "refund": refund, "kind": s(doc, "kind"), "amount": money(amount), "currency": s(doc, "currency_code"),
-                "gateway": s(doc, "gateway"), "email": s(&order, "commerce_contact_email"), "notify": b(doc, "notify_customer"),
+                "payment": s(doc, "payment"), "email": s(&order, "commerce_contact_email"), "notify": b(doc, "notify_customer"),
             });
             outbox::enqueue(hc.tx, hc.ctx.tenant, "commerce.order_refunded", Some("SalesOrder"), Some(so), event).await?;
             if b(doc, "notify_customer") {
@@ -906,15 +1024,7 @@ async fn finish(hc: &mut HookCtx<'_>, doc: &Doc, reference: Option<String>, note
                 crate::tell::message(hc.kernel, hc.tx, &sctx, "commerce.order_refunded", so, s(&order, "commerce_contact_email"), values, vec![]).await?;
             }
         }
-        None => {
-            let (pr, _) = paid_payment_of(hc, doc).await?;
-            let invoice = id(doc, "sales_invoice");
-            let event = json!({
-                "sales_invoice": invoice, "number": s(doc, "order_number"), "refund": refund, "amount": money(amount), "currency": s(doc, "currency_code"),
-                "gateway": s(doc, "gateway"), "email": s(&pr, "payer_email"), "notify": b(doc, "notify_customer"),
-            });
-            outbox::enqueue(hc.tx, hc.ctx.tenant, "commerce.payment_refunded", Some("SalesInvoice"), invoice, event).await?;
-        }
+        None => {}
     }
     if failed.is_none() {
         release_waiting_card(hc, doc).await?;
@@ -929,11 +1039,11 @@ async fn finish(hc: &mut HookCtx<'_>, doc: &Doc, reference: Option<String>, note
 /// booked: the card refund that waited for it is finished now.
 async fn release_waiting_card(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
     let (Some(refund), Some(so)) = (id(doc, "id"), id(doc, "sales_order")) else { return Ok(()) };
-    if s(doc, "kind") != Some("Cancellation") || s(doc, "gateway") == Some(GIFT_CARD) {
+    if s(doc, "kind") != Some("Cancellation") || is_card(doc) {
         return Ok(());
     }
-    for (sib, gateway, st) in sibling_cancellations(hc.tx, hc.ctx.tenant, so, refund).await? {
-        if gateway == GIFT_CARD && st == "Approved" {
+    for (sib, payment, st) in sibling_cancellations(hc.tx, hc.ctx.tenant, so, refund).await? {
+        if payment.is_empty() && st == "Approved" {
             let waiting = get(hc.kernel, hc.ctx, hc.tx, "OrderRefund", sib).await?;
             Box::pin(finish(hc, &waiting, None, None)).await?;
         }
@@ -977,28 +1087,32 @@ async fn try_books(hc: &mut HookCtx<'_>, refund: &Doc) -> Result<Option<String>>
 /// before it shipped, its payment reversed and the order cancelled. Returns the fields to set.
 async fn post_books(hc: &mut HookCtx<'_>, refund: &Doc) -> Result<Doc> {
     let actor = elevated(hc.ctx);
-    let (_, pe) = paid_payment_of(hc, refund).await?;
-    let pe_id = id(&pe, "id").ok_or_else(|| Error::internal("payment without id"))?;
     let mut out = Doc::new();
-    // Part of a payment: only the money moves, against the credit note the app made (if any).
-    if s(refund, "kind") == Some("Payment") {
-        let credits: Vec<Uuid> = id(refund, "credit_note").into_iter().collect();
-        let entry = money_out(hc, &actor, refund, &pe, &credits).await?;
-        set(&mut out, "journal_entry", entry.to_string());
-        return Ok(out);
-    }
     let so_id = id(refund, "sales_order").ok_or_else(|| Error::internal("refund without order"))?;
-    // What an edit of the order took off it: the payment's surplus goes back, no goods and no credit note.
+    // What an edit of the order took off it: Payments gives the surplus back and books it; no goods, no credit note.
     if s(refund, "kind") == Some("Adjustment") {
-        let entry = money_out(hc, &actor, refund, &pe, &[pe_id]).await?;
-        set(&mut out, "journal_entry", entry.to_string());
         return Ok(out);
     }
     if s(refund, "kind") == Some("Cancellation") {
-        // A gift card's payment cancelled gives its value back to the card; its checkout invoice goes too.
-        hc.kernel.cancel_tx(&actor, hc.tx, "PaymentEntry", pe_id, None).await?;
-        // An order paid two ways is cancelled by the last of its payments to go back.
-        if payments_made(hc.tx, hc.ctx.tenant, so_id).await? > 0 {
+        // A gift card's part cancelled gives its value back to the card (its receipt cancelled); a payment's part
+        // Payments gives back and books itself.
+        if is_card(refund) {
+            let so = get(hc.kernel, hc.ctx, hc.tx, "SalesOrder", so_id).await?;
+            if let Some(pe) = id(&so, "commerce_card_entry") {
+                hc.kernel.cancel_tx(&actor, hc.tx, "PaymentEntry", pe, None).await?;
+            }
+        }
+        // An order paid two ways is cancelled by the last of its refunds to finish (rule 6: never the invoice in the
+        // transaction that voids: every payment here was taken and is refunded, none voided now).
+        let open: i64 = sqlx::query_scalar(
+            "select count(*) from e_order_refund where tenant_id = $1 and sales_order = $2 and kind = 'Cancellation' and status in ('Requested', 'Approved', 'Refund Failed') and id <> $3",
+        )
+        .bind(hc.ctx.tenant)
+        .bind(so_id)
+        .bind(id(refund, "id"))
+        .fetch_one(&mut **hc.tx)
+        .await?;
+        if open > 0 {
             return Ok(out);
         }
         let invoices: Vec<Uuid> = sqlx::query_scalar(
@@ -1037,21 +1151,16 @@ async fn post_books(hc: &mut HookCtx<'_>, refund: &Doc) -> Result<Doc> {
     if s(refund, "destination") == Some("Store Credit") {
         let entry = as_store_credit(hc, &actor, refund, &credits).await?;
         set(&mut out, "payment_entry", entry.to_string());
-    } else if s(refund, "gateway") == Some(GIFT_CARD) {
+    } else if is_card(refund) {
+        let so = get(hc.kernel, hc.ctx, hc.tx, "SalesOrder", so_id).await?;
+        let pe_id = id(&so, "commerce_card_entry").ok_or_else(|| Error::internal("a gift card's part without its receipt"))?;
+        let pe = get(hc.kernel, hc.ctx, hc.tx, "PaymentEntry", pe_id).await?;
         let entry = onto_card(hc, &actor, refund, &pe, &credits).await?;
         set(&mut out, "payment_entry", entry.to_string());
-    } else {
-        let entry = money_out(hc, &actor, refund, &pe, &credits).await?;
-        set(&mut out, "journal_entry", entry.to_string());
     }
+    // A payment's part: Payments gives the money back and settles the credit note (named on its refund).
     close_if_done(hc, &actor, so_id, &asked).await?;
     Ok(out)
-}
-
-async fn paid_payment_of(hc: &mut HookCtx<'_>, refund: &Doc) -> Result<(Doc, Doc)> {
-    let pr = get(hc.kernel, hc.ctx, hc.tx, "PaymentRequest", id(refund, "payment_request").ok_or_else(|| Error::internal("refund without payment"))?).await?;
-    let pe = get(hc.kernel, hc.ctx, hc.tx, "PaymentEntry", id(&pr, "payment_entry").ok_or_else(|| Error::internal("payment without entry"))?).await?;
-    Ok((pr, pe))
 }
 
 /// Delivery note that puts goods back: a return against the note that sent them.
@@ -1088,48 +1197,6 @@ async fn return_note(hc: &mut HookCtx<'_>, actor: &Ctx, note: Uuid, picks: &[(Uu
     hc.kernel.submit_tx(actor, hc.tx, "DeliveryNote", id_, None).await
 }
 
-/// Posts the refund out of the bank the payment came into, against what the credit notes left
-/// owing the shopper, so the shopper's account nets to nothing.
-async fn money_out(hc: &mut HookCtx<'_>, actor: &Ctx, refund: &Doc, pe: &Doc, credits: &[Uuid]) -> Result<Uuid> {
-    let co = company(hc.kernel, &sys(hc.ctx), hc.tx, id(refund, "company").ok_or_else(|| Error::internal("refund without company"))?).await?;
-    if id(pe, "currency") != Some(co.currency_id) {
-        return Err(Error::invalid("this payment was taken in another currency than the company's: the money out is posted by hand"));
-    }
-    let amount = d(refund, "amount");
-    let (Some(receivable), Some(bank), Some(customer)) = (id(pe, "party_account"), id(pe, "bank_account"), id(pe, "customer")) else {
-        return Err(Error::invalid("the payment names no bank account or receivable account to post the refund against"));
-    };
-    let of = if id(refund, "sales_order").is_some() { "web order" } else { "the payment of" };
-    let remark = format!("Refund {} of {of} {}", s(refund, "number").unwrap_or_default(), s(refund, "order_number").unwrap_or_default());
-    let entry = json!({
-        "company": co.id, "posting_date": hc.ctx.today().to_string(), "remark": remark,
-        "accounts": [
-            {"account": receivable, "party_type": "Customer", "customer": customer, "debit": money(amount), "remarks": remark},
-            {"account": bank, "credit": money(amount), "remarks": remark},
-        ],
-    });
-    let draft = hc.kernel.insert_tx(actor, hc.tx, "JournalEntry", entry.as_object().cloned().unwrap_or_default()).await?;
-    let je = id(&draft, "id").ok_or_else(|| Error::internal("journal entry without id"))?;
-    let posted = hc.kernel.submit_tx(actor, hc.tx, "JournalEntry", je, None).await?;
-    let owed = rows(&posted, "accounts").iter().find(|l| s(l, "party_type") == Some("Customer")).and_then(|l| id(l, "id"));
-    let (Some(owed), today) = (owed, hc.ctx.today()) else { return Err(Error::internal("the refund's journal entry has no customer line")) };
-    let mut left = amount;
-    for note in credits {
-        if left <= Decimal::ZERO {
-            break;
-        }
-        let Some(item) = ledger::load_open_item(hc.tx, hc.ctx.tenant, *note, true).await? else { continue };
-        if item.outstanding >= Decimal::ZERO {
-            continue;
-        }
-        let x = left.min(-item.outstanding);
-        ledger::allocate(hc.kernel, hc.tx, hc.ctx, co.id, *note, "JournalEntry", je, today, -x, -x).await?;
-        ledger::allocate(hc.kernel, hc.tx, hc.ctx, co.id, owed, "JournalEntry", je, today, x, x).await?;
-        left -= x;
-    }
-    Ok(je)
-}
-
 /// Puts a refund back onto the gift card that paid: a refund payment loading that card (ERP's stored
 /// value), allocated to what the credit notes left owing the shopper.
 async fn onto_card(hc: &mut HookCtx<'_>, actor: &Ctx, refund: &Doc, pe: &Doc, credits: &[Uuid]) -> Result<Uuid> {
@@ -1153,7 +1220,7 @@ async fn onto_card(hc: &mut HookCtx<'_>, actor: &Ctx, refund: &Doc, pe: &Doc, cr
     let entry = json!({
         "company": s(refund, "company"), "posting_date": hc.ctx.today().to_string(), "payment_type": "Pay", "is_refund": true,
         "customer": s(pe, "customer"), "currency": s(pe, "currency"), "paid_amount": money(amount), "references": references,
-        "stored_value_account": account.to_string(), "remarks": remark, "commerce_sales_order": s(refund, "sales_order"),
+        "stored_value_account": account.to_string(), "remarks": remark,
     });
     let draft = hc.kernel.insert_tx(actor, hc.tx, "PaymentEntry", entry.as_object().cloned().unwrap_or_default()).await?;
     let made = id(&draft, "id").ok_or_else(|| Error::internal("payment entry without id"))?;
@@ -1258,22 +1325,5 @@ mod tests {
         assert!(over.contains("INR 60"), "{over}");
         assert!(check_cap(n("100"), n("0"), Decimal::ZERO, "INR").is_err(), "nothing to send back");
         assert!(check_cap(n("100"), n("130"), n("1"), "INR").is_err(), "nothing left at all");
-    }
-
-    #[test]
-    fn only_the_gateway_of_the_payment_reports_it() {
-        let schema = ferrum_meta::Schema { version: 1, fy_start_month: 4, ..Default::default() };
-        let ctx = |email: &str| {
-            let mut c = Ctx::system(Uuid::nil(), std::sync::Arc::new(schema.clone()));
-            c.email = email.into();
-            c
-        };
-        let mut refund = Doc::new();
-        set(&mut refund, "gateway", "stripe");
-        assert!(the_gateway(&ctx("stripe@plugins.ferrum.invalid"), &refund).is_ok());
-        assert!(the_gateway(&ctx("paypal@plugins.ferrum.invalid"), &refund).is_err());
-        assert!(the_gateway(&ctx("manager@shop.test"), &refund).is_err(), "a person does not report a gateway's refund");
-        set(&mut refund, "gateway", "Cash on Delivery");
-        assert!(the_gateway(&ctx("cash on delivery@plugins.ferrum.invalid"), &refund).is_err(), "nobody reports an offline refund but a person");
     }
 }

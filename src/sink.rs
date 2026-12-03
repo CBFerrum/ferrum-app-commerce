@@ -34,7 +34,8 @@ impl EventSink for PaymentEvents {
     async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
         let Some(topic) = ev.topic.strip_prefix("payments.") else { return Ok(()) };
         let source = ev.payload.get("source_entity").and_then(Value::as_str);
-        let ours = INTENT_TOPICS.contains(&topic) || topic == "movement_posted";
+        let refund_topic = matches!(topic, "refund_succeeded" | "refund_failed" | "refund_reversed");
+        let ours = INTENT_TOPICS.contains(&topic) || topic == "movement_posted" || refund_topic;
         if !ours || source != Some("SalesOrder") {
             return Ok(());
         }
@@ -48,7 +49,13 @@ impl EventSink for PaymentEvents {
             let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
             let mut cancel = false;
             if outbox::first_time(&mut tx, ev.tenant_id, CONSUMER, ev.id).await? {
-                cancel = follow(k, &ctx, &mut tx, so, topic, &ev.payload).await?;
+                cancel = if refund_topic {
+                    // A refund of the order's payment: its OrderRefund follows what Payments says of it now.
+                    crate::refund::follow_refund(k, &ctx, &mut tx, &ev.payload).await?;
+                    false
+                } else {
+                    follow(k, &ctx, &mut tx, so, topic, &ev.payload).await?
+                };
             }
             tx.commit().await?;
             Ok(cancel)

@@ -388,6 +388,8 @@ async fn scenario() {
         .expect("tenant");
     let session = k.login("shop", "admin@shop.test", "Correct-Horse-9").await.expect("login");
     let ctx = k.load_ctx(tenant, session.user, Some(session.token_version), "it".into()).await.expect("ctx");
+    // The administrator works at a screen (refunds and Payments' accounts are approved there).
+    let ctx = screen(&k, &ctx).await;
     let site = k.hooks.site("commerce").cloned().expect("storefront registered");
     let t = T { k: k.clone(), ctx, site };
 
@@ -1221,6 +1223,8 @@ async fn shop_on(k: Arc<Kernel>, slug: &str, packages: &[&str], settings: Value)
         .expect("tenant");
     let session = k.login(slug, "admin@shop.test", "Correct-Horse-9").await.expect("login");
     let ctx = k.load_ctx(tenant, session.user, Some(session.token_version), "it".into()).await.expect("ctx");
+    // The administrator works at a screen (refunds and Payments' accounts are approved there).
+    let ctx = screen(&k, &ctx).await;
     let site = k.hooks.site("commerce").cloned().expect("storefront registered");
     let t = T { k: k.clone(), ctx, site };
 
@@ -5212,4 +5216,159 @@ fn packages_are_valid_without_payment_requests() {
     }
     let commerce = packages.iter().find(|p| p.name() == "commerce").unwrap();
     assert!(commerce.manifest.uses.iter().any(|u| u.capability == "payments.payment_intent.create"), "Commerce asks Payments through uses");
+}
+
+// ───────────────────────────── M1b: refunds and returns go back through Payments ─────────────────────────────
+
+/// Commerce's grant in Payments to approve its own refunds on the card account (an administrator at a screen).
+async fn grant_refunds(t: &T, account: Uuid, up_to: &str, per_day: &str) {
+    t.k.insert(&t.ctx, "PaymentGrant", obj(json!({"account": account, "app": "commerce", "grant": "Approve Its Refunds", "up_to": up_to, "per_day": per_day})))
+        .await
+        .expect("the grant");
+}
+
+/// A paid and shipped (invoiced) order of two mugs on the card account.
+async fn paid_and_shipped(t: &T, key: &str) -> Placed {
+    let a = place(t, json!([{"item": "blue-mug", "qty": 2}]), GUEST, "fakepay", key).await;
+    pay(t, &t.ctx, a.request.unwrap(), a.total, key).await;
+    t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"notify": "No"})).await.expect("shipped and invoiced");
+    a
+}
+
+async fn return_one(t: &T, who: &Ctx, so: Uuid) -> ferrum_kernel::Result<(Uuid, Value)> {
+    let line = t.get("SalesOrder", so).await["items"][0]["id"].clone();
+    let reason = t.insert("ReturnReason", json!({"reason": format!("Changed mind {}", Uuid::now_v7().simple()), "restock": true})).await;
+    let r =
+        t.k.insert(
+            who,
+            "OrderRefund",
+            obj(json!({"sales_order": so.to_string(), "kind": "Return", "reason": reason["id"], "lines": [{"sales_order_line": line, "qty": "1"}]})),
+        )
+        .await?;
+    let rid = uid(&r);
+    let out = t.k.run_action(who, "OrderRefund", rid, "approve_refund", json!({})).await?;
+    Ok((rid, out))
+}
+
+#[test]
+fn a_return_books_goods_then_refunds_through_payments() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1b-return").await;
+        let pk = kit();
+        grant_refunds(&t, pk.card, "10000", "50000").await;
+        let a = paid_and_shipped(&t, "m1b-ret-1").await;
+        let (rid, out) = return_one(&t, &t.ctx, a.so).await.expect("approved at a screen");
+        assert_eq!(out["status"], json!("Approved"), "{out}");
+        let r = t.get("OrderRefund", rid).await;
+        assert!(r["credit_note"].is_string() && r["delivery_note"].is_string(), "the goods' books come first: {r:?}");
+        let pr: Uuid = r["payments_refund"].as_str().expect("asked of Payments").parse().unwrap();
+        let p = t.get("PaymentRefund", pr).await;
+        assert_eq!((p["status"].clone(), dec(&p["amount"]), p["credit_note"].clone()), (json!("Approved"), dec(&r["amount"]), r["credit_note"].clone()));
+        settle(&t).await;
+        let r = t.get("OrderRefund", rid).await;
+        assert_eq!(r["status"], json!("Refunded"), "Payments' refund_succeeded, read back, finishes it: {r:?}");
+        assert_eq!(
+            dec(&t.get("SalesInvoice", uid(r["credit_note"].as_str().map(|c| json!({"id": c})).unwrap().as_object().unwrap())).await["outstanding_amount"]),
+            Decimal::ZERO
+        );
+        assert_eq!(t.get("SalesOrder", a.so).await["commerce_payment_status"], json!("Partly Refunded"));
+        assert_eq!(
+            t.count("JournalEntry", json!({"remark": format!("Refund {} of web order {}", r["number"].as_str().unwrap(), a.number)})).await,
+            0,
+            "Commerce books no money out"
+        );
+        // Not at a screen (an API key's context): refused.
+        let key = t.k.load_ctx(t.ctx.tenant, t.ctx.user, None, "api".into()).await.unwrap();
+        let refused = return_one(&t, &key, a.so).await;
+        assert!(matches!(refused, Err(Error::Forbidden(ref m)) if m.contains("at a screen")), "{refused:?}");
+    });
+}
+
+#[test]
+fn a_return_without_the_grant_waits_in_payments() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1b-nogrant").await;
+        let a = paid_and_shipped(&t, "m1b-ng-1").await;
+        let (rid, out) = return_one(&t, &t.ctx, a.so).await.expect("approved");
+        assert_eq!(out["waiting"], json!("Waiting for approval in Payments"), "{out}");
+        let r = t.get("OrderRefund", rid).await;
+        assert_eq!((r["status"].clone(), r["decision_note"].clone()), (json!("Approved"), json!("Waiting for approval in Payments")));
+        let p = t.get("PaymentRefund", r["payments_refund"].as_str().unwrap().parse().unwrap()).await;
+        assert_eq!(p["status"], json!("Requested"), "a person decides it in Payments");
+        let declined = t.k.run_action(&t.ctx, "OrderRefund", rid, "decline", json!({})).await;
+        assert!(matches!(declined, Err(Error::Invalid(ref m)) if m.contains("decline it in Payments")), "{declined:?}");
+    });
+}
+
+#[test]
+fn a_cancellation_refunds_each_payment_once() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1b-cancel").await;
+        let pk = kit();
+        grant_refunds(&t, pk.card, "10000", "50000").await;
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "fakepay", "m1b-can-1").await;
+        pay(&t, &t.ctx, a.request.unwrap(), a.total, "m1b-can-1").await;
+        // An edit that owes more: the balance is a second payment.
+        let line = t.get("SalesOrder", a.so).await["items"][0]["idx"].clone();
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_update_items", json!({"changes": [{"line": line, "qty": "2"}], "notify": "No"}))
+            .await
+            .expect("changed");
+        settle(&t).await;
+        let balance = intents_of(&t, a.so).await.into_iter().find(live).expect("the balance asked");
+        pay(&t, &t.ctx, uid(&balance), Decimal::ZERO, "m1b-can-2").await;
+        let first = t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_cancel", json!({})).await.expect("cancelled");
+        assert_eq!(first["refunds"].as_array().unwrap().len(), 2, "one refund per payment: {first}");
+        let again = t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_cancel", json!({})).await;
+        assert!(again.is_err(), "each payment once: {again:?}");
+        settle(&t).await;
+        settle(&t).await;
+        assert_eq!(t.count("PaymentRefund", json!({})).await, 2, "two refunds in Payments, each once");
+        let so = t.get("SalesOrder", a.so).await;
+        assert_eq!((so["docstatus"].clone(), so["commerce_payment_status"].clone()), (json!(2), json!("Refunded")));
+    });
+}
+
+#[test]
+fn a_refund_failed_at_the_provider_shows_on_the_order_refund() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("m1b-failed").await;
+        let pk = kit();
+        grant_refunds(&t, pk.card, "10000", "50000").await;
+        let a = paid_and_shipped(&t, "m1b-fail-1").await;
+        pk.fake.fault(
+            "POST /refunds",
+            fakepay::Fault::Answer(400, json!({"error": {"type": "invalid_request", "message": "the card was closed", "code": "card_closed"}})),
+        );
+        let (rid, _) = return_one(&t, &t.ctx, a.so).await.expect("approved");
+        settle(&t).await;
+        let r = t.get("OrderRefund", rid).await;
+        assert_eq!(r["status"], json!("Refund Failed"), "{r:?}");
+        assert!(r["refund_error"].is_string());
+        // Approved again: a new refund in Payments (the earlier one ended and freed its amount), and it goes through.
+        pk.fake.fault("POST /refunds", fakepay::Fault::Pass);
+        t.k.run_action(&t.ctx, "OrderRefund", rid, "approve_refund", json!({})).await.expect("approved again");
+        settle(&t).await;
+        assert_eq!(t.get("OrderRefund", rid).await["status"], json!("Refunded"));
+        assert_eq!(t.count("PaymentRefund", json!({})).await, 2);
+    });
+}
+
+#[test]
+fn gift_card_refunds_unchanged() {
+    run_one(async {
+        let (shop, _kind, code, account) = card_shop("m1b-card").await;
+        let t = &shop.t;
+        let (cart, _) = t.new_cart(None, json!([{"item": "blue-mug", "qty": 1}])).await;
+        t.cart_ok(&cart, "PUT", "/cart/details", Some(details("card@example.com", "Card", "IN"))).await;
+        let done = t.checkout(None, &cart, "m1b-card-0001", json!({"accept_terms": true, "gift_card": {"code": code}})).await.expect("paid by the card");
+        let so = uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await);
+        assert!(intents_of(t, so).await.is_empty(), "a card alone asks Payments for nothing");
+        let before = dec(&t.get("StoredValueAccount", account).await["balance"]);
+        t.k.run_action(&t.ctx, "SalesOrder", so, "web_ship", json!({"notify": "No"})).await.expect("shipped");
+        let (rid, _) = return_one(t, &t.ctx, so).await.expect("the card's part goes back");
+        let r = t.get("OrderRefund", rid).await;
+        assert_eq!((r["status"].clone(), r["payment"].clone()), (json!("Refunded"), Value::Null), "{r:?}");
+        assert!(dec(&t.get("StoredValueAccount", account).await["balance"]) > before, "back onto the card");
+        assert_eq!(t.count("PaymentRefund", json!({})).await, 0, "no refund in Payments for the card's part");
+    });
 }
