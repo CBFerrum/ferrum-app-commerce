@@ -1,4 +1,4 @@
-// Refunds and money a gateway took and could not book, as cards that say where each stands and
+// Refunds, as cards that say where each stands and
 // offer what a person may do next: approve, decline, say it was refunded another way, post to the
 // books. The server holds what may follow each state and who may do it, and says no with its
 // reason; a gateway can never approve one of these.
@@ -9,7 +9,7 @@ import { api, docPath, refusal, relativeTime, t, isolate } from "@ferrum/client"
 import { Alert, Badge, Button, confirmDialog, Dialog, Field, Icon, Menu, MenuItem, toast, placed } from "@ferrum/kit";
 import { amountText } from "./queues";
 import { copy, type Rights } from "./data";
-import { type Exception, exceptionWords, gatewayName, type Refund, refundWords, type Words } from "./standing";
+import { gatewayName, type Refund, refundWords, type Words } from "./standing";
 
 const isCash = (gateway?: string | null) => gateway === "Manual" || gateway === "Cash on Delivery";
 
@@ -129,7 +129,7 @@ export function RefundRow({ r, rights, showOrder = true, onChange }: { r: Refund
       message: (
         <>
           <p>
-            {placed(t("{p1} sends it to the shopper who paid{p2}. This sends money and cannot be undone."), { p1: isolate(gatewayName(r.gateway)), p2: r.order_number ? t(" for order {order_number}", { order_number: r.order_number }) : "" })}
+            {placed(t("{p1} sends it to the shopper who paid{p2}. This sends money and cannot be undone."), { p1: isolate(r.payment ? t("Payments") : t("The gift card")), p2: r.order_number ? t(" for order {order_number}", { order_number: r.order_number }) : "" })}
           </p>
           {r.note && <p className="muted">“{isolate(r.note)}”</p>}
         </>
@@ -137,7 +137,7 @@ export function RefundRow({ r, rights, showOrder = true, onChange }: { r: Refund
       confirmLabel: t("Send {value}", { value: amountText(r.amount, r.currency_code) }),
       danger: true,
     });
-    if (ok) await attempt("approve_refund", t("Approved. The gateway sends it within a few minutes."));
+    if (ok) await attempt("approve_refund", t("Sent to Payments"));
   };
   const can = rights.decides;
   const status = r.status;
@@ -257,88 +257,3 @@ export function RefundRow({ r, rights, showOrder = true, onChange }: { r: Refund
   );
 }
 
-export function ExceptionRow({ x, rights, order, onChange }: { x: Exception; rights: Rights; order?: { id: string; number?: string | null } | null; onChange: () => void }) {
-  const [asking, setAsking] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const words = exceptionWords(x, amountText);
-  const run = (name: string, params: Record<string, unknown> = {}) => act("PaymentException", x.id, name, params, onChange);
-  const approve = async () => {
-    const sum = x.amount != null && x.amount !== "" ? amountText(x.amount, x.currency_code) : "this payment";
-    const ok = await confirmDialog({
-      title: t("Send {sum} back?", { sum }),
-      message: t("{value} refunds the whole payment ({value2}) to the payer. This sends money and cannot be undone.", { value: gatewayName(x.gateway), value2: x.gateway_reference ?? "no reference" }),
-      confirmLabel: t("Refund it"),
-      danger: true,
-    });
-    if (!ok) return;
-    setBusy(true);
-    try {
-      await run("approve_refund");
-      toast(t("Approved. The gateway sends it within a few minutes."));
-    } catch (e) {
-      toast(refusal(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const open = x.status === "Open" || x.status === "Refund Failed";
-  return (
-    <>
-      <Card
-        id={`exception-${x.id}`}
-        words={words}
-        title={
-          <>
-            <strong>{x.amount != null && x.amount !== "" ? amountText(x.amount, x.currency_code) : t("An amount the gateway did not say")}</strong>
-            <span className="muted"> {t("· payment not booked")}</span>
-            {(order || x._titles?.payment_request) && (
-              <>
-                {isolate(" ")}
-                · {order ? <Link to={`/o/${order.id}`}>{order.number ?? x._titles?.payment_request}</Link> : x._titles?.payment_request}
-              </>
-            )}
-          </>
-        }
-        meta={
-          <>
-            {isolate(gatewayName(x.gateway))}
-            {x.created_at ? t(" · reported {value}", { value: relativeTime(x.created_at) }) : ""}
-            {x.approved_by ? t(" · approved by {approved_by}", { approved_by: x.approved_by }) : ""} <Reference value={x.gateway_reference} what={t("payment reference")} />
-          </>
-        }
-        actions={
-          rights.settles && open ? (
-            <>
-              <Button variant="primary" size="sm" icon="check" loading={busy} onClick={() => void approve()}>
-                {x.status === "Refund Failed" ? t("Approve again") : t("Approve refund")}
-              </Button>
-              <Button size="sm" onClick={() => setAsking(true)}>
-                {t("Settled another way")}
-              </Button>
-            </>
-          ) : rights.settles && x.status === "Refund Approved" ? (
-            <Button size="sm" onClick={() => setAsking(true)}>
-              {t("Settled another way")}
-            </Button>
-          ) : null
-        }
-      >
-        {rights.ready && !rights.settles && open && <p className="faint cm-money-note">{t("A manager decides this.")}</p>}
-      </Card>
-      {asking && (
-        <Say
-          title={t("Settled another way?")}
-          label={t("How it was settled")}
-          hint={t("For instance: refunded from the provider's own dashboard on 3 May.")}
-          required
-          confirm={t("It is settled")}
-          onClose={() => setAsking(false)}
-          onSubmit={async (note) => {
-            await run("resolve", { note });
-            setAsking(false);
-          }}
-        />
-      )}
-    </>
-  );
-}

@@ -191,7 +191,7 @@ export function Desk() {
   const q = useQuery({ queryKey: ["commerce", "desk"], queryFn: ({ signal }) => workingOrders(signal) });
   const refresh = useCallback(() => void qc.invalidateQueries({ queryKey: ["commerce"] }), [qc]);
   useLiveEntity("SalesOrder", refresh);
-  useLiveEntity("PaymentRequest", refresh);
+  useLiveEntity("PaymentIntent", refresh);
   useLiveEntity("DeliveryNote", refresh);
   useLiveEntity("SalesInvoice", refresh);
   const set = (change: Record<string, string | null>) => {

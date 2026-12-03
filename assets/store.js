@@ -756,18 +756,18 @@ async function checkoutView(root) {
 
 /** After the order is placed: to the gateway's page when there is one, waiting a little for the gateway to make it. */
 async function sendOn(root, done, online) {
-  const request = done.payment_request;
+  const request = done.payment;
   const go = (url) => location.assign(typeof url === "string" && url.startsWith("https://") ? url : withLang("/order"));
-  if (!online || !request || request.status !== "Initiated" || request.payment_url || !request.id) return go(request?.payment_url);
+  if (!online || !request || request.status !== "Open" || request.pay_url || !request.id) return go(request?.pay_url);
   // Online payment: the gateway writes its page for the request a moment after the order, so ask for it.
   const stop = h("a", { href: withLang("/order"), text: t("sendon.instead") });
   root.replaceChildren(h("div", { class: "state", role: "status" }, h("h2", { text: t("sendon.placed") }), done.order ? cardNote(done.order) : null, h("p", { class: "muted", text: t("sendon.taking") }), h("p", {}, stop)));
   for (let i = 0; i < 12; i++) {
     await new Promise((r) => setTimeout(r, 1500));
     try {
-      const now = await call("GET", `/payment-requests/${encodeURIComponent(request.id)}`, null, { "x-order-token": done.order_token });
-      if (typeof now.payment_url === "string" && now.payment_url.startsWith("https://")) return go(now.payment_url);
-      if (now.status !== "Initiated") break;
+      const now = await call("GET", `/payments/${encodeURIComponent(request.id)}`, null, { "x-order-token": done.order_token });
+      if (typeof now.pay_url === "string" && now.pay_url.startsWith("https://")) return go(now.pay_url);
+      if (now.status !== "Open") break;
     } catch {
       break;
     }
@@ -901,13 +901,15 @@ function retryPanel(o, link, reload) {
         try {
           const made = await call("POST", "/orders/pay", { number: link.number, email: addr, token: link.token, payment_method: form.elements.method.value, return_url: RETURN });
           saved.set(ORDER, { number: link.number, email: addr, token: link.token });
-          const url = made.payment_request?.payment_url;
+          const url = made.payment?.pay_url;
           if (typeof url === "string" && url.startsWith("https://")) return void location.assign(url);
           announce(t("retry.asked"));
           reload();
         } catch (e) {
           go.disabled = false;
           go.removeAttribute("aria-busy");
+          // The earlier payment, on another method, is closing (Payments ends it first): try again in a moment.
+          if (e.status === 409) return void flash(box, t("retry.closing"));
           if (!fieldError(form, e)) flash(box, e.message);
         }
       });

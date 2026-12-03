@@ -46,7 +46,7 @@ afterEach(() => vi.unstubAllGlobals());
 async function mount(at = "/variants/w1") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   qc.setQueryData(["me"], me);
-  for (const name of ["OrderRefund", "PaymentRequest", "PaymentException", "ReturnRequest", "WebsiteItem"]) qc.setQueryData(["meta", name], { name, permissions: perms(name === "WebsiteItem" ? "all" : "none") });
+  for (const name of ["OrderRefund", "PaymentIntent", "ReturnRequest", "WebsiteItem"]) qc.setQueryData(["meta", name], { name, permissions: perms(name === "WebsiteItem" ? "all" : "none") });
   const host = document.createElement("div");
   document.body.append(host);
   await act(async () => {

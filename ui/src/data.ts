@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError, api, docPath, refusal, t } from "@ferrum/client";
 import { confirmDialog, toast } from "@ferrum/kit";
 import { can, useEntityMeta, useMe } from "@ferrum/records";
-import { amountText, type Order, withMethods } from "./queues";
+import { amountText, type Order } from "./queues";
 
 export const list = <T,>(entity: string, query: Record<string, string | number | boolean>, signal?: AbortSignal) => api.get<{ rows: T[]; total?: number }>(`/api/v1/${entity}`, query, signal);
 export const f = (filters: unknown[]) => JSON.stringify(filters);
@@ -30,11 +30,7 @@ export async function workingOrders(signal?: AbortSignal): Promise<Order[]> {
   ]);
   const seen = new Set<string>();
   const orders = [...open.rows, ...unpaid.rows].filter((o) => !seen.has(o.id) && seen.add(o.id));
-  // Orders from before the method was remembered on the order: ask their payment requests.
-  const lacking = orders.filter((o) => !o.commerce_payment_method && o.commerce_payment_status !== "Not Required").map((o) => o.id);
-  if (!lacking.length) return orders;
-  const requests = await soft(list<{ sales_order?: string | null; gateway?: string | null }>("PaymentRequest", { filters: f([["sales_order", "in", lacking]]), fields: "sales_order,gateway", sort: "created_at desc", limit: 500 }, signal));
-  return withMethods(orders, requests);
+  return orders;
 }
 
 /** Roles that run the store's orders: the server holds the same list and refuses anyone else. */
@@ -51,8 +47,6 @@ export interface Rights {
   decides: boolean;
   /** May record a payment received. */
   takesPayment: boolean;
-  /** May decide on money a gateway could not book. */
-  settles: boolean;
   /** Reads the refunds and the money a gateway could not book. */
   seesMoney: boolean;
   /** Reads return requests and the stock alerts. */
@@ -66,22 +60,20 @@ export interface Rights {
 export function useRights(): Rights {
   const me = useMe();
   const refundMeta = useEntityMeta("OrderRefund");
-  const requestMeta = useEntityMeta("PaymentRequest");
-  const exceptionMeta = useEntityMeta("PaymentException");
+  // Payments' own record: who may record money received by hand there (cash on delivery, a bank transfer).
+  const paymentMeta = useEntityMeta("PaymentIntent");
   const returnMeta = useEntityMeta("ReturnRequest");
   const returns = returnMeta.data?.permissions;
   const itemMeta = useEntityMeta("WebsiteItem");
   const refunds = refundMeta.data?.permissions;
-  const requests = requestMeta.data?.permissions;
-  const exceptions = exceptionMeta.data?.permissions;
+  const payments = paymentMeta.data?.permissions;
   return {
-    ready: !me.isPending && !refundMeta.isPending && !requestMeta.isPending && !exceptionMeta.isPending,
+    ready: !me.isPending && !refundMeta.isPending && !paymentMeta.isPending,
     ships: !!me.data && (me.data.user.is_admin || me.data.user.roles.some((r) => ORDER_ROLES.includes(r))),
     asks: can(refunds, "create"),
     decides: can(refunds, "write"),
-    takesPayment: can(requests, "write"),
-    settles: can(exceptions, "write"),
-    seesMoney: can(refunds, "read") || can(exceptions, "read"),
+    takesPayment: can(payments, "write"),
+    seesMoney: can(refunds, "read"),
     seesReturns: can(returns, "read"),
     decidesReturns: can(returns, "write"),
     editsCatalog: can(itemMeta.data?.permissions, "write"),
@@ -99,7 +91,6 @@ export function useWaiting(): number | undefined {
       const counts = await Promise.all([
         total("OrderRefund", [["status", "in", ["Requested", "Refund Failed"]]]),
         total("OrderRefund", [["status", "=", "Refunded"], ["booked", "=", false]]),
-        total("PaymentException", [["status", "in", ["Open", "Refund Failed"]]]),
       ]);
       return counts.reduce((a, b) => a + b, 0);
     },
@@ -107,29 +98,29 @@ export function useWaiting(): number | undefined {
   return q.data;
 }
 
-interface Request {
+interface Payment {
   id: string;
   amount?: string | null;
-  currency_code?: string | null;
-  gateway?: string | null;
+  currency?: string | null;
 }
 
 /** Records that the payment of an order came in (cash on delivery, a bank transfer), after asking. */
 export async function markPaid(order: { id: string; number?: string | null }): Promise<boolean> {
   try {
-    const found = await list<Request>("PaymentRequest", { filters: f([["sales_order", "=", order.id], ["status", "in", ["Initiated", "Failed"]]]), fields: "amount,currency_code,gateway", sort: "created_at desc", limit: 1 });
-    const request = found.rows[0];
-    if (!request) {
-      toast(t("There is no open payment request on this order."), "error");
+    // The order's payment waiting for the payer on a manual account (Payments' record).
+    const found = await list<Payment>("PaymentIntent", { filters: f([["source_entity", "=", "SalesOrder"], ["source_id", "=", order.id], ["status", "=", "Awaiting Payer"]]), fields: "amount,currency", sort: "created_at desc", limit: 1 });
+    const payment = found.rows[0];
+    if (!payment) {
+      toast(t("There is no payment waiting for the payer on this order."), "error");
       return false;
     }
     const ok = await confirmDialog({
       title: t("Mark {value} as paid?", { value: order.number ?? t("this order") }),
-      message: (request.gateway ? t("{value} received by {gateway}. The payment goes into the books.", { value: amountText(request.amount, request.currency_code), gateway: request.gateway }) : t("{value} received. The payment goes into the books.", { value: amountText(request.amount, request.currency_code) })),
+      message: t("{value} received. Payments books it.", { value: amountText(payment.amount, payment.currency) }),
       confirmLabel: t("Mark paid"),
     });
     if (!ok) return false;
-    await api.post(docPath("PaymentRequest", request.id, "actions", "mark_paid"), { amount: request.amount, currency: request.currency_code });
+    await api.post(docPath("PaymentIntent", payment.id, "actions", "mark_received"), { amount: payment.amount, reference: order.number ?? "" });
     toast(t("Payment recorded"));
     return true;
   } catch (e) {

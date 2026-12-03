@@ -56,7 +56,7 @@ describe("what the server says saving would do", () => {
   });
 
   it("tells what was saved from the server's own figures", () => {
-    expect(savedWords({ total: "1100", difference: "100", owed: "0", payment_request: "pr1" }, money)).toBe("Saved. The order now comes to ₹1100. That is ₹100 more than before. The shopper is asked for it with a payment link on their order page.");
+    expect(savedWords({ total: "1100", difference: "100", owed: "0", payment: "pr1" }, money)).toBe("Saved. The order now comes to ₹1100. That is ₹100 more than before. The shopper is asked for it with a payment link on their order page.");
     expect(savedWords({ total: "900", difference: "-100", owed: "-100", refund: null }, money)).toContain("The store owes the shopper ₹100.");
   });
 });

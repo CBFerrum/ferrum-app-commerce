@@ -41,11 +41,11 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 |---|---|
 | **Version** | 0.20.1 (packages: `commerce` 0.6.3, Store Subscriptions connector 0.1.0, Phone Check connector 0.1.0) |
 | **Kind** | Its own interface at `/commerce/` (today, orders desk, returns, money, stock alerts, variants, storefront words) plus a server-rendered storefront and Ferrum's standard lists and forms |
-| **What it adds** | 29 entities (14 records and 15 line tables), 5 roles, 5 reports, 16 message templates, 1 menu, 2 create shortcuts, 3 payment gateway plugins |
+| **What it adds** | 27 entities (12 records and 15 line tables), 5 roles, 5 reports, 16 message templates, 1 menu, 2 create shortcuts |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; ERP `>=0.34.0` (installing Commerce installs ERP) |
 | **Works with** | ERP (items, customers, stock, orders, invoices, promotions, gift cards), Finance (subscriptions), Stock Operations (variants), Bookings (deposits), Retail (returns at a till), Campaigns and Mail (events and messages) |
 | **Languages** | Admin in English, Arabic, Hindi; storefront words English with per-language overrides |
-| **Tests** | 72 Rust tests against a real PostgreSQL, 16 interface test files, 27 gateway tests against scripted and mock providers |
+| **Tests** | 72 Rust tests against a real PostgreSQL, 16 interface test files |
 | **Licence** | AGPL-3.0-only |
 
 ## 📸 Screenshots
@@ -129,7 +129,7 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 - **Cart.** Quantities, removing, steppers, and a placeholder while it loads. The cart asks where it is going (country, region, postal code), lists the delivery methods for the place and shows the total for it, so the total shown is the total charged. A cart's token is shown once and only its hash is stored.
 - **Agents fill carts as shoppers do.** Every cart change, review and stock alert is an operation of the platform's gate (`commerce.shopping_cart.add_item`, `.set_details`, `commerce.website_item.submit_review` and the rest), which the storefront's routes call too: an agent with the right fills a cart exactly as the page does, and a request sent again with the same `Idempotency-Key` is done once.
 - **Priced on every change.** Price list, promotions, tax and rounding come from the selling engine; clients choose items and quantities, never prices or totals.
-- **Checkout in one transaction.** Customer, contact and addresses, final pricing, a stock re-check, a submitted ERP sales order and a payment request, idempotent per cart and client key. It is the operation `commerce.shopping_cart.checkout`, which the storefront calls through the gate and an agent may too. Two named steps, a folded summary, each refused field marked beside it.
+- **Checkout in one transaction.** Customer, contact and addresses, final pricing, a stock re-check, a submitted ERP sales order and its payment asked of the Payments app, idempotent per cart and client key. It is the operation `commerce.shopping_cart.checkout`, which the storefront calls through the gate and an agent may too. Two named steps, a folded summary, each refused field marked beside it.
 - **Guest and signed-in checkout.** A guest gives an email; a signed-in portal customer gets their own prices and orders.
 - **Tax follows the delivery address.** Checkout records the shipping address as a structured Address (country, region, postcode), which ERP's country rules read; the store's tax template is the fallback.
 - **On a phone.** Empty categories, no results and nothing in stock each say what to do next, and every view has a failure with a way on.
@@ -145,19 +145,19 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 ### 🚚 Shipping and stock
 
 - **Shipping rules as zones.** A rule is a fixed charge or bands by order amount or total weight, limited to countries, regions and postal ranges, with a free-over threshold. The charge is a service line, so it is taxed, invoiced and booked like any other.
-- **Stock that counts orders.** Sellable quantity is stock on hand in the store's warehouses less what open orders still have to deliver. An unpaid web order reserves stock until its payment request expires. Enforcing stock refuses quantities beyond it; non-stock items never run out.
+- **Stock that counts orders.** Sellable quantity is stock on hand in the store's warehouses less what open orders still have to deliver. An unpaid web order reserves stock until its payment ends in Payments. Enforcing stock refuses quantities beyond it; non-stock items never run out.
 - **Shipped in parts, from several warehouses.** Each line is reserved in the warehouse that holds it. Ship Web Order takes lines, part of a line, and a warehouse for each, with carrier, tracking number and link, whether to tell the shopper, and whether to invoice at the same time.
 - **Shipment news.** Shipped, out for delivery and delivered mails; the upkeep reads ERP's carrier shipments to tell the shopper once each.
 
 ### 💳 Payments
 
-- **Payment requests.** A request asks to pay a web order or an invoice, in whole or in part (a deposit). Status Initiated, Paid, Failed, Cancelled or Expired, with expiry, payment link, gateway reference and failure reason.
-- **Three gateways ship,** as WebAssembly plugins: Stripe (Checkout Session, signed webhook), PayPal (orders captured when the buyer approves, webhook verified through PayPal) and Razorpay (Payment Link: UPI, cards, netbanking, wallets). Each request becomes one link or session, once however often the event arrives; a five-minute reconcile asks the provider about open requests so a lost webhook delays rather than loses a payment.
-- **Manual methods.** Bank transfer and Cash on Delivery are payment methods too; a person marks them paid.
-- **Booked at once.** A confirmed payment becomes an ERP payment entry allocated to the order's open invoices, otherwise an advance applied when the invoice is submitted.
-- **Payment exceptions.** Money a gateway took but could not book (the request had closed, the amount changed) is a Payment Exception that a manager sees, with a refund the gateway carries out once however often it is retried.
+- **Payments through the Payments app.** A web order's payment is the Payments app's (Hyperswitch underneath): checkout asks for it on the store method's payment account, Payments takes and books the money, and the order's status (Pending, Authorized, Paid, Failed, Expired, Cancelled, Partly Refunded, Refunded) follows what Payments says, read back on each of its events. Commerce ships no gateway plugin.
+- **Taken at the first shipment** where the method says so and the provider can hold a payment: held at checkout, captured once when the first parcel ships.
+- **Manual methods.** Bank transfer and Cash on Delivery are paid into a manual payment account; Payments' staff record the money when it arrives.
+- **Booked by Payments.** The receipt is Payments' booking on ERP's payment entry, naming the order; Commerce applies it to the order's invoice when the invoice is submitted, or when the receipt posts later.
+- **Unwanted money is returned by Payments** (a payment taken after its order stopped wanting it): the Money screen points there.
 - **Pay the rest.** A shopper whose gift card covered part and whose card failed can pay what is left.
-- **Subscriptions** (Store Subscriptions connector with Finance): a website item can be sold as a Finance plan; the web order pays the first period and Finance bills the rest. Each renewal gets a payment request through the order's method; signed-in customers see their subscriptions in the portal, pay a renewal, or cancel (running to the end of the period paid for). Other apps ask whether a customer is entitled to a plan.
+- **Subscriptions** (Store Subscriptions connector with Finance): a website item can be sold as a Finance plan; the web order pays the first period and Finance bills the rest. Each renewal gets a payment in Payments through the order's method; signed-in customers see their subscriptions in the portal, pay a renewal, or cancel (running to the end of the period paid for). Other apps ask whether a customer is entitled to a plan.
 
 ### 🧾 The orders desk
 
@@ -176,15 +176,15 @@ same engine that invoices, and a refund leaves credit notes and bank entries beh
 - **Return requests.** A ReturnRequest is approved or declined with a note, then Receive Goods makes the refund, with the amount less the fee shown before it is confirmed. The shopper's reason, note, the terms they were given and whether it came inside the window are on the request.
 - **Refunds of four kinds.** Return, Cancellation, Payment (a part of a payment, for apps such as Bookings) and Adjustment (an order change). The server works out the amount by making the credit note, holds it to what the payment still has, and a person approves.
 - **The books follow, all or nothing.** A return delivery note, a credit note, the money posted out of the bank and matched to what the credit note owes, and the order closed when nothing is left to ship. If the books refuse, the refund stays Refunded, says why, and can be posted again.
-- **Gateways carry out refunds** once however often retried. Cash and bank transfers are refunded by hand and recorded.
-- **The Money screen.** Refunds waiting for a decision, and payments a gateway took and could not book. A manager approves (the amount, the gateway and a warning that it sends money are on the confirmation), declines with a reason, or says it was refunded another way.
+- **Payments carries out refunds** once however often retried, and books them; a refund of the store's own approval needs Commerce's grant in Payments, else it waits there for a person.
+- **The Money screen.** Refunds waiting for a decision. A manager at a screen approves (the amount and a warning that it sends money are on the confirmation), declines with a reason, or says it was refunded another way.
 - **Return reasons** with a restock default.
 
 ### ✉️ Mail and events
 
 - **Sixteen editable message templates,** per language: order placed, payment received, payment failed (with a link to try again), shipped, out for delivery, delivered, cancelled, refunded, order changed, return requested, return approved, return declined, back in stock, cart reminder, gift card issued and store credit issued.
 - **Cart reminder.** An idle cart with an email becomes Abandoned and, where the shopper agreed at checkout (May Remind About This Cart), is reminded.
-- **Events for other apps.** `commerce.order_placed`, `order_shipped`, `order_refunded`, `order_paid`, `payment_failed`, `payment_expired`, `payment_refunded`, `invoice_paid` and `cart_abandoned` go to the outbox for mailers, webhooks and automations. They carry tokens, so treat them as confidential.
+- **Events for other apps.** `commerce.order_placed`, `order_shipped`, `order_refunded`, `order_paid`, `payment_failed`, `payment_expired` (`{sales_order, number, payment, email}`: the payment is Payments' id), `payment_refunded`, `invoice_paid` and `cart_abandoned` go to the outbox for mailers, webhooks and automations. They carry tokens, so treat them as confidential.
 
 ### 📊 Reports
 
@@ -213,18 +213,18 @@ sequenceDiagram
     participant Store as Storefront
     participant Engine as Selling engine
     participant ERP as ERP sales order
-    participant Gateway as Gateway plugin
+    participant Payments as Payments app
     Shopper->>Store: add items, apply a code
     Store->>Engine: price and tax the cart
     Engine-->>Store: totals
     Shopper->>Store: checkout (idempotent)
     Store->>ERP: customer, address, submitted sales order
-    Store-->>Shopper: payment request
-    Gateway->>Store: mark paid
+    Store-->>Shopper: payment (pay link)
+    Payments->>Store: intent_captured (read back)
     Store->>ERP: payment entry, applied at invoicing
 ```
 
-The cart is priced by the selling engine each time it changes. Checkout creates the order and a payment request in one transaction, and a gateway plugin confirms payment, which ERP books as an advance applied when the order is invoiced.
+The cart is priced by the selling engine each time it changes. Checkout creates the order and asks the Payments app for its payment in one transaction; Payments takes and books the money, and Commerce reads the payment back on each of its events and applies the receipt to the order's invoice.
 
 ### From order to refund
 
@@ -235,14 +235,14 @@ flowchart LR
     S --> I["Invoiced"]
     I -->|"shopper asks to return"| RQ["Return request"]
     RQ -->|"desk approves, goods received"| RF["Refund approved"]
-    RF --> GW["Gateway sends money back"]
+    RF --> GW["Payments sends money back"]
     GW --> BK["Credit note, restock, bank entry"]
     O -->|"cancel before shipping"| RF
     classDef app fill:#be185d,color:#fff,stroke:#be185d
     class O,RQ,RF app
 ```
 
-Refunds follow one path whether the goods come back or the order is cancelled. A person approves, the gateway the order was paid with carries it out, then the books follow.
+Refunds follow one path whether the goods come back or the order is cancelled. A person at a screen approves, the goods' books come first (return delivery, credit note), then Payments gives the money back from the payment it took and settles the credit note.
 
 ## 🧱 Data model
 
@@ -256,8 +256,7 @@ Refunds follow one path whether the goods come back or the order is cancelled. A
 | ShoppingCart | A sales-shaped cart | Status (Open, Abandoned, Ordered, Expired), lines, taxes, delivery place, promotions, totals |
 | CouponCode | A code that unlocks a pricing rule | Validity, minimum order, total and per-customer limits, used count |
 | ShippingRule | A delivery method | Basis (Fixed, Order Amount, Total Weight), bands, countries, regions, postal ranges, free over |
-| PaymentRequest | A request to pay an order or invoice | Status (Initiated, Paid, Failed, Cancelled, Expired), gateway, amount, link, reference |
-| PaymentException | Money taken that could not be booked | Open until refunded or resolved |
+| OrderRefund | Money going back for an order | Kind, status (Requested, Approved, Refunded, Refund Failed, Declined), the payment it gives back from and Payments' refund |
 | OrderRefund | Money sent back | Kind (Return, Cancellation, Payment, Adjustment), status (Requested, Approved, Refunded, Refund Failed, Declined), books posted |
 | ReturnRequest, ReturnReason | A shopper's request and why goods come back | Requested, approved, declined, received |
 | StorefrontWords | A language's storefront words | One JSON record per language |
@@ -271,23 +270,23 @@ Lines and child tables (cart items, website item images, categories, related ite
 | Website Manager | Runs the store: settings, catalog, reviews, shipping, coupons, promotions, payments, refunds, returns, storefront words, ships and invoices web orders, and changes and creates carts (for a shopper, or through an agent). Cancelling, changing or mailing an order again is for those who write orders (Sales Manager, Sales User) |
 | Sales Manager | Reads carts, payments, shipping and coupons; works refunds and returns |
 | Sales User | Reads the store's records; can raise a refund |
-| Accounts Manager | Works payment requests and refunds |
-| Accounts User | Works payment requests; reads refunds |
+| Accounts Manager | Works refunds |
+| Accounts User | Reads refunds |
 
 ### ⏱️ Upkeep
 
-Every minute, one replica at a time: expire overdue payment requests (cancelling unpaid orders as configured and releasing their stock), mark idle carts Abandoned and old carts Expired, send cart reminders, tell shoppers a back-in-stock alert is answered, and read carrier shipments to tell shoppers about delivery.
+Every minute, one replica at a time: follow web orders still Pending whose payments ended (a lost event repaired; cancelling unpaid orders as configured, only after reading their payments, and releasing their stock), mark idle carts Abandoned and old carts Expired, send cart reminders, tell shoppers a back-in-stock alert is answered, and read carrier shipments to tell shoppers about delivery.
 
 ## 🔌 Integrations
 
 | With | How | Needs |
 |---|---|---|
 | ERP | Items, customers, price lists, stock, sales orders, invoices, promotions, gift cards and store credit are ERP's; finding or making a customer is ERP's operation | ERP 0.34.0 or later |
-| Stripe, PayPal, Razorpay | Built as WebAssembly plugins in `gateways/`; webhooks signed and checked | Your own provider account, keys and webhook |
+| Payments (required) | A web order's payments, captures, voids and refunds through its operations (`uses`), its events read back | Payments 0.3.1 or later, a payment account chosen for each store payment method |
 | Finance | The Store Subscriptions connector sells plans | Finance installed |
 | Telecom | The Phone Check connector asks for a one-time code before cash on delivery, through Telecom's verification operations | Telecom 0.9 or later installed, and the store's setting on |
 | Stock Operations | Generate Variants | Installed |
-| Bookings and other apps | Ask for a payment or a part refund through the platform's gate: the operations `commerce.sales_invoice.request_payment` on a submitted SalesInvoice and `commerce.payment_request.refund` on a paid PaymentRequest, each once per key | The other app installed |
+| Bookings and other apps | Ask the Payments app for their own payments and refunds (Commerce offers no payment operation any more) | Payments installed |
 | Retail | Returns at a store against Commerce's invoice; the same stock and customers | Retail installed |
 | Mail, Campaigns | Shopper mails are message templates; events feed journeys | Mail installed |
 | Carriers | ERP's carrier shipments are read to tell the shopper | A carrier connection in ERP |
@@ -315,7 +314,7 @@ Compared with Shopify, BigCommerce, WooCommerce, Adobe Commerce (Magento) and, a
 | Live carrier rates and shipping labels | ❌ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Partial shipments from several warehouses | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Tax by delivery place | 🟡 [3] | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Card and wallet payments through major gateways | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Card and wallet payments through major gateways | ✅ through Payments (Hyperswitch); Commerce ships no gateway plugin | ✅ | ✅ | ✅ | ✅ | ✅ |
 | A wide catalogue of payment providers | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Saved cards, Apple Pay and Google Pay on the storefront | ❌ | ✅ | ✅ | 🟡 | 🟡 | 🟡 |
 | Edit an order after it is placed | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ |
@@ -455,7 +454,7 @@ After installing:
 1. Open **Store Settings** and fill in the company, currency, price list, tax template, warehouses (and the fulfilment warehouse), the shipping item, allowed countries, and payment methods. The pickers offer only the chosen company's records.
 2. Give people the roles **Website Manager** (and **Sales Manager**, **Sales User**, **Accounts Manager** or **Accounts User** as they fit).
 3. Add **Shipping Rules**, **Item Categories** and **Website Items** (or import them as CSV); use **Generate Variants** for sizes and colours.
-4. Install a payment gateway plugin: build `gateways/` for `wasm32-unknown-unknown`, install the `.wasm` with its `manifest.json` as an administrator, point the provider's webhook at `https://<your host>/api/public/<workspace>/<gateway>/webhook`, and add a payment method for it in Store Settings. Cash on Delivery and bank transfer need no plugin.
+4. Install the Payments app, connect it (Hyperswitch), and choose a payment account for each store payment method in Store Settings: a manual account for Manual and Cash on Delivery, a provider's account for an online method. **Upgrading:** choose a payment account for each store payment method; online payments stay off until Payments is connected.
 5. In **Domains**, point a host at the store (target `site:commerce`) so the storefront is served at its root.
 6. Review the **After Sales** tab (cancellation and return windows, restocking fee, where refunds go) and edit the shopper mail templates.
 7. Optional: install the Store Subscriptions connector where Finance is installed.
@@ -499,17 +498,6 @@ createuser ferrum --pwprompt && createdb -O ferrum ferrum_commerce_test
 FERRUM_COMMERCE_TEST_DATABASE_URL=postgres://ferrum:ferrum@localhost:5432/ferrum_commerce_test cargo test
 ```
 
-The gateway plugins are a separate workspace in `gateways/`:
-
-```bash
-cd gateways
-rustup target add wasm32-unknown-unknown
-cargo build --release --target wasm32-unknown-unknown
-cargo test
-```
-
-Gateway tests run against scripted providers; with test-mode keys in the environment (`STRIPE_TEST_SECRET_KEY`, `RAZORPAY_TEST_KEY_ID` and `RAZORPAY_TEST_KEY_SECRET`, `PAYPAL_SANDBOX_CLIENT_ID` and `PAYPAL_SANDBOX_CLIENT_SECRET`) they also talk to the provider's test mode, and without them those tests say they were skipped. Live keys are refused.
-
 The admin interface lives in `ui/` and builds with Ferrum-Frontend's packages (checked out at `../ferrum/web`); the storefront's script and stylesheet are in `assets/`:
 
 ```bash
@@ -531,7 +519,6 @@ packages/commerce/         entities (cart, catalog, coupons, payments, refunds, 
 packages/commerce_subscriptions/  the Finance connector's package
 connectors/subscriptions/  the Store Subscriptions connector manifest
 connectors/telecom/        the Phone Check connector manifest
-gateways/                  Stripe, PayPal and Razorpay plugins (WebAssembly) and their shared kit
 src/                       Rust: cart, checkout, payment, refund, shipping, catalog, storefront pages, upkeep
 assets/                    the storefront's script, stylesheet and words
 ui/                        the admin interface (React and Vite), built into ui/dist

@@ -138,7 +138,7 @@ export interface Saved {
   total?: string;
   difference?: string;
   owed?: string;
-  payment_request?: string | null;
+  payment?: string | null;
   refund?: string | null;
   settlement?: Settlement;
   lines?: PreviewLine[];
@@ -183,7 +183,7 @@ export function savedWords(r: Saved, money: (v: unknown) => string): string {
   const parts = [t("Saved. The order now comes to {total}.", { total: money(r.total) })];
   if (diff > 0) parts.push(t("That is {amount} more than before.", { amount: money(diff) }));
   if (diff < 0) parts.push(t("That is {amount} less than before.", { amount: money(-diff) }));
-  if (r.payment_request) parts.push(t("The shopper is asked for it with a payment link on their order page."));
+  if (r.payment) parts.push(t("The shopper is asked for it with a payment link on their order page."));
   else if (r.refund) parts.push(t("A refund of the difference was made."));
   if (num(r.owed) > 0) parts.push(t("The shopper still owes {amount}.", { amount: money(r.owed) }));
   if (num(r.owed) < 0) parts.push(t("The store owes the shopper {amount}.", { amount: money(-num(r.owed)) }));

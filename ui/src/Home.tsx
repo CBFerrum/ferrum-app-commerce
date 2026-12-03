@@ -10,7 +10,7 @@ import { Link } from "react-router";
 import { api, refusal, todayIso, t as tr, isolate } from "@ferrum/client";
 import { Alert, Badge, Button, ListSkeleton, StatePanel, statusTone, toast, useLiveEntity, useShellTitle, placed } from "@ferrum/kit";
 import { can, useMetaIndex } from "@ferrum/records";
-import { amountText, counts, queue, STAGES, waitedDays } from "./queues";
+import { amountText, counts, type Order, queue, STAGES, waitedDays } from "./queues";
 import { REQUEST_PAYMENT } from "./tones";
 import { f, list, soft, useWaiting, workingOrders } from "./data";
 import { Tabs } from "./Tabs";
@@ -100,7 +100,11 @@ interface Payment {
 function Payments() {
   const q = useQuery({
     queryKey: ["commerce", "payments"],
-    queryFn: ({ signal }) => soft(list<Payment>("PaymentRequest", { filters: f([["status", "in", ["Failed", "Expired"]]]), sort: "created_at desc", limit: 10, fields: "sales_order,order_number,payer_name,gateway,amount,currency_code,status" }, signal)),
+    // Web orders whose payment did not go through: the order's own status, from what Payments said of its payments.
+    queryFn: ({ signal }) =>
+      soft(list<Order>("SalesOrder", { filters: f([["commerce_web_order", "=", true], ["commerce_payment_status", "in", ["Failed", "Expired"]]]), sort: "modified desc", limit: 10, fields: "number,customer_name,commerce_payment_method,rounded_total,currency,commerce_payment_status" }, signal)).then((rows) =>
+        rows.map((o) => ({ id: o.id, sales_order: o.id, order_number: o.number, payer_name: o.customer_name, gateway: o.commerce_payment_method, amount: o.rounded_total == null ? null : String(o.rounded_total), currency_code: null, status: o.commerce_payment_status })),
+      ),
   });
   if (q.error) return <p className="muted">{tr("Payments cannot be shown ({error}).", { error: refusal(q.error) })}</p>;
   if (!q.data) return <ListSkeleton rows={2} />;
@@ -210,9 +214,7 @@ export function CommerceHome() {
   const refresh = useCallback(() => void qc.invalidateQueries({ queryKey: ["commerce"] }), [qc]);
   useLiveEntity("SalesOrder", refresh);
   useLiveEntity("ItemReview", refresh);
-  useLiveEntity("PaymentRequest", refresh);
   useLiveEntity("OrderRefund", refresh);
-  useLiveEntity("PaymentException", refresh);
   if (meta && !readable("WebsiteItem") && !readable("SalesOrder")) {
     return (
       <StatePanel kind="denied">{tr("Ask an administrator for the Website Manager role.")}</StatePanel>
@@ -250,7 +252,7 @@ export function CommerceHome() {
       <div className="cm-columns">
         {readable("SalesOrder") && card("cm-deliver", tr("Orders at the desk"), <AtTheDesk />)}
         {readable("ItemReview") && card("cm-reviews", tr("Reviews waiting"), <Reviews />)}
-        {readable("PaymentRequest") && card("cm-payments", tr("Payments that did not go through"), <Payments />)}
+        {readable("SalesOrder") && card("cm-payments", tr("Payments that did not go through"), <Payments />)}
         {readable("WebsiteItem") && card("cm-catalog", tr("Catalog"), <Catalog />)}
       </div>
     </div>

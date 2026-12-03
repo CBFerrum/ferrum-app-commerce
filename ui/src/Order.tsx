@@ -11,8 +11,8 @@ import { ApiError, api, docPath, formatDate, formatDateTime, relativeTime, t as 
 import { Alert, Badge, Button, EmptyState, ErrorState, Icon, Menu, MenuItem, ListSkeleton, ReaderSkeleton, statusTone, toast, useLiveEntity, useShellTitle } from "@ferrum/kit";
 import { amountText, isOffline, isPaid, nextStep, type Order, statusWords, units, withMethods } from "./queues";
 import { copy, f, invoiceOrder, list, markPaid, soft, trackingLink, useRights } from "./data";
-import { ExceptionRow, RefundRow } from "./Decisions";
-import { type Exception, gatewayName, type Refund } from "./standing";
+import { RefundRow } from "./Decisions";
+import { gatewayName, type Refund } from "./standing";
 import { CancelOrderDialog } from "./CancelOrder";
 import { EditOrderDialog } from "./EditOrder";
 import { RefundDialog } from "./Refund";
@@ -67,14 +67,42 @@ interface Request {
 }
 
 const REFUND_FIELDS =
-  "number,sales_order,order_number,kind,amount,currency_code,gateway,status,requested_by,approved_by,approved_at,refunded_at,refund_reference,refund_error,booked,booking_error,decision_note,note,payment_reference,created_at,updated_at";
-const EXCEPTION_FIELDS = "gateway,gateway_reference,payment_request,amount,currency_code,reason,status,approved_by,approved_at,refund_reference,refund_error,note,created_at";
+  "number,sales_order,order_number,kind,amount,currency_code,payment,payments_refund,payments_refund_status,status,requested_by,approved_by,approved_at,refunded_at,refund_reference,refund_error,booked,booking_error,decision_note,note,created_at,updated_at";
+
+/** The order's payments as Payments holds them (its PaymentIntent, read with the person's own rights), in the words
+ * the page already shows them in. Someone who may not read Payments' records sees none here: the order's own status
+ * still says how it stands. */
+interface Intent {
+  id: string;
+  number?: string | null;
+  amount?: string | null;
+  currency?: string | null;
+  status?: string | null;
+  captured_amount?: string | null;
+  refunded_amount?: string | null;
+  expires_at?: string | null;
+  pay_url?: string | null;
+  failure_reason?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
 
 async function related(id: string, signal?: AbortSignal) {
   const mine = f([["sales_order", "=", id]]);
   const through = (extra: unknown[]) => f([["items.sales_order", "=", id], ["docstatus", "=", 1], ...extra]);
   const [payments, deliveries, invoices, refunds, audit] = await Promise.all([
-    soft(list<Request>("PaymentRequest", { filters: mine, fields: "number,gateway,amount,currency_code,status,expires_at,paid_at,payment_url,gateway_reference,failure_reason,refunded_amount,created_at,updated_at", sort: "created_at desc", limit: 20 }, signal)),
+    soft(
+      list<Intent>("PaymentIntent", {
+        filters: f([["source_entity", "=", "SalesOrder"], ["source_id", "=", id]]),
+        fields: "number,amount,currency,status,captured_amount,refunded_amount,expires_at,pay_url,failure_reason,created_at,updated_at",
+        sort: "created_at desc",
+        limit: 20,
+      }, signal),
+    ).then((rows) =>
+      rows.map((p): Request => ({ id: p.id, number: p.number, amount: p.amount, currency_code: p.currency, status: p.status, expires_at: p.expires_at,
+        payment_url: p.pay_url, failure_reason: p.failure_reason, refunded_amount: p.refunded_amount, created_at: p.created_at, updated_at: p.updated_at,
+        paid_at: p.status === "Captured" ? p.updated_at : null })),
+    ),
     soft(list<Delivery & { status?: string }>("DeliveryNote", { filters: through([]), fields: "number,posting_date,is_return,status,transporter,commerce_tracking_number,commerce_tracking_url,created_at", sort: "created_at asc", limit: 20 }, signal)),
     soft(list<Invoice & { outstanding_amount?: string }>("SalesInvoice", { filters: through([]), fields: "number,posting_date,is_return,status,rounded_total,outstanding_amount,created_at", sort: "created_at asc", limit: 20 }, signal)),
     soft(list<Refund>("OrderRefund", { filters: mine, fields: REFUND_FIELDS, sort: "created_at desc", limit: 50, titles: "true" }, signal)),
@@ -86,8 +114,7 @@ async function related(id: string, signal?: AbortSignal) {
   ]);
   // Credit notes carry no link to the order, only to the invoice they credit.
   const credits = invoices.length ? await soft(list<Invoice & { outstanding_amount?: string }>("SalesInvoice", { filters: f([["return_against", "in", invoices.map((i) => i.id)], ["docstatus", "=", 1]]), fields: "number,posting_date,is_return,status,rounded_total,outstanding_amount,created_at", sort: "created_at asc", limit: 20 }, signal)) : [];
-  const exceptions = payments.length ? await soft(list<Exception>("PaymentException", { filters: f([["payment_request", "in", payments.map((p) => p.id)]]), fields: EXCEPTION_FIELDS, sort: "created_at desc", limit: 20, titles: "true" }, signal)) : [];
-  return { payments, deliveries, invoices: [...invoices, ...credits], refunds, exceptions, audit };
+  return { payments, deliveries, invoices: [...invoices, ...credits], refunds, audit };
 }
 
 function Section({ id, title, children, action }: { id: string; title: string; children: ReactNode; action?: ReactNode }) {
@@ -179,11 +206,13 @@ function Payment({ p, order, mayAsk, mayTake, onPaid, onRefund }: { p: Request; 
     <li className="cm-payment" data-status={p.status}>
       <div className="cm-payment-head">
         <strong>{isolate(sum(p.amount))}</strong>
+        {/* Payments' own record, for whoever may read it there (the link answers 403 otherwise). */}
+        {p.number && <a href={`/payments/e/PaymentIntent/${p.id}`}>{isolate(p.number)}</a>}
         <span>{tr("via")} {isOffline(p.gateway) ? p.gateway : gateway}</span>
         <Badge tone={statusTone(p.status, REQUEST_PAYMENT)}>{isolate(p.status ?? "")}</Badge>
       </div>
       <p className="faint cm-payment-line">
-        {p.status === "Paid" && p.paid_at ? tr("Paid {value}", { value: relativeTime(p.paid_at) }) : p.status === "Initiated" ? (p.expires_at ? tr("Open until {value}", { value: relativeTime(p.expires_at) }) : tr("Open until it is paid")) : p.status === "Expired" ? tr("Ran out of time") : p.status === "Failed" ? p.failure_reason ?? tr("The payment failed") : tr("Cancelled")}
+        {(p.status === "Paid" || p.status === "Captured") && p.paid_at ? tr("Paid {value}", { value: relativeTime(p.paid_at) }) : p.status === "Authorized" ? tr("Held: taken when the order ships") : p.status === "Initiated" || p.status === "Open" || p.status === "Awaiting Payer" ? (p.expires_at ? tr("Open until {value}", { value: relativeTime(p.expires_at) }) : tr("Open until it is paid")) : p.status === "Expired" ? tr("Ran out of time") : p.status === "Failed" ? p.failure_reason ?? tr("The payment failed") : tr("Cancelled")}
         {p.gateway_reference && (
           <>
             {isolate(" · ")}
@@ -196,7 +225,7 @@ function Payment({ p, order, mayAsk, mayTake, onPaid, onRefund }: { p: Request; 
       </p>
       {Number(p.refunded_amount ?? 0) > 0 && <p className="cm-payment-line">{isolate(sum(p.refunded_amount))} {tr("sent back so far.")}</p>}
       <div className="row">
-        {p.status === "Initiated" && p.payment_url && (
+        {(p.status === "Initiated" || p.status === "Open" || p.status === "Awaiting Payer") && p.payment_url && (
           <Button size="sm" icon="copy" onClick={() => void copy(p.payment_url ?? "", tr("Payment link"))}>
             {tr("Copy payment link")}
           </Button>
@@ -233,11 +262,10 @@ function OrderPage({ id }: { id: string }) {
   const refresh = useCallback(() => void qc.invalidateQueries({ queryKey: ["commerce"] }), [qc]);
   const mine = useCallback((e: { id: string }) => void (e.id === id && refresh()), [id, refresh]);
   useLiveEntity("SalesOrder", mine);
-  useLiveEntity("PaymentRequest", refresh);
+  useLiveEntity("PaymentIntent", refresh);
   useLiveEntity("OrderRefund", refresh);
   useLiveEntity("DeliveryNote", refresh);
   useLiveEntity("SalesInvoice", refresh);
-  useLiveEntity("PaymentException", refresh);
   const o = order.data;
   useShellTitle(o?.number ? tr("Order {number}", { number: o.number }) : null);
 
@@ -301,14 +329,14 @@ function OrderPage({ id }: { id: string }) {
           deliveries: more.data.deliveries,
           invoices: more.data.invoices,
           refunds: more.data.refunds,
-          exceptions: more.data.exceptions,
+          exceptions: [],
           audit: more.data.audit,
         },
         { money: say, gateway: gatewayName },
       )
     : [];
   const { shown, hidden } = fold(story, showAll ? 1000 : 8);
-  const counts = more.data ? { refunds: more.data.refunds.length, exceptions: more.data.exceptions.length } : { refunds: 0, exceptions: 0 };
+  const counts = more.data ? { refunds: more.data.refunds.length } : { refunds: 0 };
 
   return (
     <div className="cm-page cm-order-page">
@@ -476,14 +504,11 @@ function OrderPage({ id }: { id: string }) {
             )}
           </Section>
 
-          {(counts.refunds > 0 || counts.exceptions > 0) && more.data && (
+          {counts.refunds > 0 && more.data && (
             <Section id="o-refunds" title={tr("Money sent back")}>
               <ul className="cm-moneys">
                 {more.data.refunds.map((r) => (
                   <RefundRow key={r.id} r={r} rights={rights} showOrder={false} onChange={refresh} />
-                ))}
-                {more.data.exceptions.map((x) => (
-                  <ExceptionRow key={x.id} x={x} rights={rights} order={{ id, number: o.number }} onChange={refresh} />
                 ))}
               </ul>
             </Section>

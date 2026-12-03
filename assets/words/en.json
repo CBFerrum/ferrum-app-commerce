@@ -160,6 +160,7 @@
  "refund.done": "{amount} refunded{why}",
  "retry.again": "Try again · {total}",
  "retry.asked": "A new payment was asked for",
+ "retry.closing": "The earlier payment is closing: try again in a moment.",
  "retry.email": "The email you ordered with",
  "retry.email_error": "Enter the email you ordered with",
  "retry.expired": "Your payment was not made in time",

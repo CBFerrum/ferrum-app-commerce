@@ -22,7 +22,7 @@ const me = { tenant: "t", user: { id: "u", email: "m@shop.test", full_name: "M",
 function client(seed: [unknown[], unknown][]) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
   qc.setQueryData(["me"], me);
-  for (const name of ["OrderRefund", "PaymentRequest", "PaymentException"]) qc.setQueryData(["meta", name], { name, permissions: perms("all") });
+  for (const name of ["OrderRefund", "PaymentIntent"]) qc.setQueryData(["meta", name], { name, permissions: perms("all") });
   for (const [key, data] of seed) qc.setQueryData(key, data);
   return qc;
 }
@@ -72,22 +72,20 @@ describe("money that needs a person", () => {
       { id: "r2", number: "REFUND-2", order_number: "SO-3", sales_order: "o3", kind: "Cancellation", amount: "300", currency_code: "INR", gateway: "stripe", status: "Refunded", booked: false, booking_error: "The period is closed.", created_at: "2026-11-01T09:00:00Z" },
       { id: "r3", number: "REFUND-3", order_number: "SO-4", amount: "10", gateway: "stripe", status: "Refunded", booked: true, created_at: "2026-11-01T09:00:00Z" },
     ];
-    const exceptions = [{ id: "x1", gateway: "paypal", gateway_reference: "PAY-1", payment_request: "p1", amount: "1149.88", currency_code: "INR", reason: "It was paid after the request closed.", status: "Open", created_at: "2026-11-01T09:00:00Z", _titles: { payment_request: "SO-9" } }];
-    const qc = client([[["commerce", "money"], { refunds, exceptions, orders: new Map([["p1", { id: "p1", sales_order: "o9", order_number: "SO-9" }]]) }]]);
+    const qc = client([[["commerce", "money"], { refunds }]]);
     const decide = plain(draw(qc, "/money", "/money", <Money />));
-    expect(decide).toContain("3 waiting for a decision");
+    expect(decide).toContain("2 waiting for a decision");
     expect(decide).toContain("Waiting for a decision");
     expect(decide).toContain("clerk@shop.test asked to send");
     expect(decide).toContain("Sent back, but not in the books yet");
     expect(decide).toContain("The period is closed.");
-    expect(decide).toContain("Taken, but could not be booked");
     expect(decide).toContain("Approve refund");
     expect(decide).toContain("Try posting again");
-    expect(decide).toContain("Payments the gateway took and could not book");
+    expect(decide).toContain("Unwanted money is returned by Payments");
     const done = plain(draw(qc, "/money?tab=done", "/money", <Money />));
     expect(done).toContain("Sent back");
     expect(done).not.toContain("clerk@shop.test");
-    expect(plain(draw(qc, "/money?tab=waiting", "/money", <Money />))).toContain("Nothing is with a gateway");
+    expect(plain(draw(qc, "/money?tab=waiting", "/money", <Money />))).toContain("Nothing is with Payments");
   });
 });
 
@@ -117,9 +115,22 @@ describe("an order", () => {
   it("tells the order, its payment, its shipment, its refund and its story", () => {
     const qc = client([[["commerce", "order", "o1"], full], [["commerce", "order", "o1", "related"], related]]);
     const html = plain(draw(qc, "/o/o1", "/o/:id", <OrderRoute />));
-    for (const expected of ["SO-1", "Blue Mug", "Shipping", "VAT", "via", "pi_1", "BlueDart · BD123", "Track it", "SINV-1", "Approved: Stripe is sending it", "Leave it with the guard", "12 MG Road", "asha@example.com", "What happened", "Order placed", "Send money back", "Nothing left to do."]) {
+    for (const expected of ["SO-1", "Blue Mug", "Shipping", "VAT", "via", "pi_1", "BlueDart · BD123", "Track it", "SINV-1", "Sent to Payments", "Leave it with the guard", "12 MG Road", "asha@example.com", "What happened", "Order placed", "Send money back", "Nothing left to do."]) {
       expect(html, expected).toContain(expected);
     }
+  });
+
+  it("order_page_shows_payments_from_payments", () => {
+    const two = {
+      ...related,
+      payments: [
+        { id: "p2", number: "PAY-2", amount: "130", currency_code: "INR", status: "Open", created_at: "2026-11-02T09:00:00Z" },
+        { id: "p1", number: "PAY-1", amount: "100", currency_code: "INR", status: "Captured", paid_at: "2026-11-01T09:02:00Z", created_at: "2026-11-01T09:00:05Z" },
+      ],
+    };
+    const qc = client([[["commerce", "order", "o1"], full], [["commerce", "order", "o1", "related"], two]]);
+    const html = plain(draw(qc, "/o/o1", "/o/:id", <OrderRoute />));
+    for (const expected of ["PAY-1", "PAY-2", "Captured", "Open"]) expect(html, expected).toContain(expected);
   });
 
   it("is a cancelled order when it is", () => {
@@ -288,5 +299,16 @@ describe("a refund card", () => {
     const text = card({ status: "Requested" }, { ...rights, decides: false });
     expect(text).toContain("A manager decides this.");
     expect(text).not.toContain("Approve");
+  });
+});
+
+describe("no_payment_exception_screens_left", () => {
+  it("names no payment exception anywhere a person goes", async () => {
+    const sources = import.meta.glob("./*.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+    for (const [file, text] of Object.entries(sources)) {
+      if (file.endsWith(".test.tsx")) continue;
+      expect(text, file).not.toContain("PaymentException");
+      expect(text, file).not.toContain("PaymentRequest");
+    }
   });
 });

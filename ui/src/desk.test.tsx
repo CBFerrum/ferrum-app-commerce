@@ -24,7 +24,7 @@ const worked = (over: Record<string, unknown> = {}) => ({
   total: "800",
   difference: "-250",
   owed: "0",
-  payment_request: null,
+  payment: null,
   refund: null,
   settlement: { kind: "refund", amount: "250", gateway: "stripe", label: "Card", status: "Requested" },
   lines: [

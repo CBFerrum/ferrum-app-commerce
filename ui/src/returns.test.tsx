@@ -20,7 +20,7 @@ const me = { tenant: "t", user: { id: "u", email: "m@shop.test", full_name: "M",
 function client(seed: [unknown[], unknown][], write: "all" | "none" = "all") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
   qc.setQueryData(["me"], me);
-  for (const name of ["OrderRefund", "PaymentRequest", "PaymentException", "ReturnRequest", "StockAlert"]) qc.setQueryData(["meta", name], { name, permissions: perms(write) });
+  for (const name of ["OrderRefund", "PaymentIntent", "ReturnRequest", "StockAlert"]) qc.setQueryData(["meta", name], { name, permissions: perms(write) });
   for (const [key, data] of seed) qc.setQueryData(key, data);
   return qc;
 }

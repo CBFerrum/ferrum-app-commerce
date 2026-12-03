@@ -1,33 +1,25 @@
-// Money that needs a person, on one screen: refunds waiting for a decision, refunds the gateway is
-// sending, and payments a gateway took and could not book, so that a manager can approve a refund
-// or say how it was settled. A gateway never approves one: it only carries out what a person
-// approved. What is waiting shows first, and on the tab.
+// Money that needs a person, on one screen: refunds waiting for a decision, refunds Payments is sending, and those
+// finished. Unwanted money (a payment taken after its order stopped wanting it) is returned by the Payments app: one
+// line points there. What is waiting shows first, and on the tab.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router";
 import { EmptyState, ErrorState, ListSkeleton, StatePanel, useLiveEntity, useShellTitle } from "@ferrum/kit";
-import { f, list, soft, useRights } from "./data";
-import { ExceptionRow, RefundRow } from "./Decisions";
-import { BUCKETS, type Bucket, exceptionBucket, type Exception, type Refund, refundBucket } from "./standing";
+import { list, soft, useRights } from "./data";
+import { RefundRow } from "./Decisions";
+import { BUCKETS, type Bucket, type Refund, refundBucket } from "./standing";
 import { Tabs } from "./Tabs";
 import { t, isolate } from "@ferrum/client";
 
-interface Request {
-  id: string;
-  sales_order?: string | null;
-  order_number?: string | null;
-}
-
 const REFUND_FIELDS =
-  "number,sales_order,order_number,kind,amount,currency_code,gateway,status,requested_by,approved_by,approved_at,refunded_at,refund_reference,refund_error,booked,booking_error,decision_note,note,payment_reference,created_at";
-const EXCEPTION_FIELDS = "gateway,gateway_reference,payment_request,amount,currency_code,reason,status,approved_by,approved_at,refund_reference,refund_error,note,created_at";
+  "number,sales_order,order_number,kind,amount,currency_code,payment,payments_refund,payments_refund_status,status,requested_by,approved_by,approved_at,refunded_at,refund_reference,refund_error,booked,booking_error,decision_note,note,created_at";
 const LIMIT = 100;
 
 const NOTHING: Record<Bucket, [string, string]> = {
-  get decide(): [string, string] { return [t("Nothing needs a decision"), t("No refund is waiting, and every payment a gateway took has been booked.")]; },
-  get waiting(): [string, string] { return [t("Nothing is with a gateway"), t("Refunds you approve show here until the gateway has sent them.")]; },
-  get done(): [string, string] { return [t("Nothing finished yet"), t("Refunds that were sent, declined or settled show here.")]; },
+  get decide(): [string, string] { return [t("Nothing needs a decision"), t("No refund is waiting.")]; },
+  get waiting(): [string, string] { return [t("Nothing is with Payments"), t("Refunds you approve show here until Payments has sent them.")]; },
+  get done(): [string, string] { return [t("Nothing finished yet"), t("Refunds that were sent or declined show here.")]; },
 };
 
 export function Money() {
@@ -39,25 +31,14 @@ export function Money() {
   const q = useQuery({
     enabled: rights.seesMoney,
     queryKey: ["commerce", "money"],
-    queryFn: async ({ signal }) => {
-      const [refunds, exceptions] = await Promise.all([
-        soft(list<Refund>("OrderRefund", { fields: REFUND_FIELDS, sort: "created_at desc", limit: LIMIT, titles: "true" }, signal)),
-        soft(list<Exception>("PaymentException", { fields: EXCEPTION_FIELDS, sort: "created_at desc", limit: LIMIT, titles: "true" }, signal)),
-      ]);
-      const wanted = [...new Set(exceptions.map((x) => x.payment_request).filter((v): v is string => !!v))];
-      const requests = wanted.length ? await soft(list<Request>("PaymentRequest", { filters: f([["id", "in", wanted]]), fields: "sales_order,order_number", limit: LIMIT }, signal)) : [];
-      return { refunds, exceptions, orders: new Map(requests.map((r) => [r.id, r])) };
-    },
+    queryFn: async ({ signal }) => ({ refunds: await soft(list<Refund>("OrderRefund", { fields: REFUND_FIELDS, sort: "created_at desc", limit: LIMIT, titles: "true" }, signal)) }),
   });
   const refresh = useCallback(() => void qc.invalidateQueries({ queryKey: ["commerce"] }), [qc]);
   useLiveEntity("OrderRefund", refresh);
-  useLiveEntity("PaymentException", refresh);
-  useLiveEntity("PaymentRequest", refresh);
 
   const buckets = useMemo(() => {
-    const out: Record<Bucket, { refunds: Refund[]; exceptions: Exception[] }> = { decide: { refunds: [], exceptions: [] }, waiting: { refunds: [], exceptions: [] }, done: { refunds: [], exceptions: [] } };
+    const out: Record<Bucket, { refunds: Refund[] }> = { decide: { refunds: [] }, waiting: { refunds: [] }, done: { refunds: [] } };
     for (const r of q.data?.refunds ?? []) out[refundBucket(r)].refunds.push(r);
-    for (const x of q.data?.exceptions ?? []) out[exceptionBucket(x)].exceptions.push(x);
     return out;
   }, [q.data]);
 
@@ -68,7 +49,7 @@ export function Money() {
     );
   }
   const here = buckets[tab];
-  const size = (b: Bucket) => buckets[b].refunds.length + buckets[b].exceptions.length;
+  const size = (b: Bucket) => buckets[b].refunds.length;
   const body = q.error ? (
     <ErrorState error={q.error} onRetry={() => void q.refetch()} />
   ) : !q.data ? (
@@ -91,20 +72,7 @@ export function Money() {
           </ul>
         </section>
       )}
-      {here.exceptions.length > 0 && (
-        <section aria-labelledby="m-exceptions">
-          <h2 className="cm-group" id="m-exceptions">
-            {t("Payments the gateway took and could not book")}
-          </h2>
-          <ul className="cm-moneys">
-            {here.exceptions.map((x) => {
-              const request = x.payment_request ? q.data.orders.get(x.payment_request) : undefined;
-              return <ExceptionRow key={x.id} x={x} rights={rights} order={request?.sales_order ? { id: request.sales_order, number: request.order_number } : null} onChange={refresh} />;
-            })}
-          </ul>
-        </section>
-      )}
-      {tab === "done" && q.data.refunds.length + q.data.exceptions.length >= LIMIT && <p className="faint">{t("Showing the latest {LIMIT} of each.", { LIMIT })}</p>}
+      {tab === "done" && q.data.refunds.length >= LIMIT && <p className="faint">{t("Showing the latest {LIMIT}.", { LIMIT })}</p>}
     </>
   );
 
@@ -113,6 +81,9 @@ export function Money() {
       <header className="cm-head">
         <div>
           <Tabs />
+          <p className="faint">
+            <a href="/payments">{t("Unwanted money is returned by Payments")}</a>
+          </p>
           <p className="page-sub" aria-live="polite">
             {q.data ? (size("decide") ? t("{value} waiting for a decision", { value: size("decide") }) : t("Nothing is waiting for a decision")) : " "}
           </p>

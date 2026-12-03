@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (0.21.0)
+
+Needs Payments 0.3.1 or later (it is now required), ERP 0.34.0 or later.
+
+- **A web order is paid through Payments (M1a).** Checkout asks the Payments app for the order's payment on the store
+  method's payment account; Payments takes and books the money; one sink reads the payment back on each of Payments'
+  events and moves the order's status (Authorized is new: held at checkout, taken at the first shipment where the
+  method says so). Pay again and an edit void a live payment first and ask the new one once it ended; the upkeep
+  cancels an unpaid order only after reading its payments; a receipt is applied to the order's invoice whenever it
+  posts. PaymentRequest, PaymentException, `commerce.sales_invoice.request_payment`, `commerce.payment_request.refund`
+  and the Stripe, PayPal and Razorpay plugins are removed: other apps ask Payments themselves. **Upgrading:** choose a
+  payment account for each store payment method; online payments stay off until Payments is connected.
+- **Refunds and returns go back through Payments (M1b).** A person at a screen approves; the goods' books come
+  first, then Payments gives the money back from the payment it took and settles the credit note; without Commerce's
+  grant "Approve Its Refunds" the refund waits in Payments for a person. Commerce no longer posts money out itself.
+- **The desk shows payments from Payments (M2).** The order page lists the order's payments from Payments (a link to
+  each for whoever may read it); the payment exceptions screen is gone (unwanted money is returned by Payments); the
+  refund's line says "Sent to Payments", "Waiting for approval in Payments" or why it failed.
+
 ## 0.20.1
 
 The app now says what an agent's calls are (AG-4). Money moves on the order's ship, invoice, change and cancel, on marking a payment paid and on refunds, and these are declared with their amount and currency; a payment request is marked as leaving the installation when submitted; a stock alert now waits in Waiting, is Sending while its mail is queued and ends Sent or Withdrawn (two states added to its list, no migration); approving a refund, declining or settling a refund or exception, approving or declining a return, moderating a review and the store's settings stay a person's decision; marking a payment failed and cancelling an order are destructive. Package `commerce` 0.6.3. No code or database change.

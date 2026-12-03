@@ -7,7 +7,7 @@ type Tones = Readonly<Record<string, Tone>>;
 /** SalesOrder.commerce_payment_status */
 export const ORDER_PAYMENT: Tones = { Pending: "amber", Paid: "green", Failed: "red", Expired: "amber", Cancelled: "neutral", "Not Required": "neutral", "Partly Refunded": "amber", Refunded: "neutral" };
 
-/** PaymentRequest.status */
+/** A web order's payment status (`commerce_payment_status`) */
 export const REQUEST_PAYMENT: Tones = { Initiated: "blue", Paid: "green", Failed: "red", Cancelled: "neutral", Expired: "amber" };
 
 /** SalesOrder.status */
