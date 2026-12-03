@@ -4,6 +4,7 @@
   module: commerce
   title_field: code
   description: "A code that unlocks a pricing rule in the web store. Saving a coupon gates its pricing rule on coupons (doc.coupon_rule), so the rule never applies to anything else."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: code, type: data, required: true, unique: true, max_length: 64, in_list: true, description: "Letters, digits, '-' and '_'; matched without regard to case"}
     - {name: pricing_rule, type: link, to: PricingRule, required: true, in_list: true}

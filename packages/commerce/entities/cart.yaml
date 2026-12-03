@@ -26,6 +26,7 @@
   company_scoped: true
   title_field: email
   search_fields: [contact_name]
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: status, type: select, options: [Open, Abandoned, Ordered, Expired], default: Open, read_only: true, in_list: true, in_filter: true}
     - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
@@ -91,45 +92,45 @@
     - {name: add_item, label: Add an Item, permission: write, hidden: true,
        params: [{name: item, label: Item, required: true, description: "A store item, by its slug or the WebsiteItem's id"},
                 {name: qty, label: Quantity, description: "A decimal as text; 1 when empty. Added to what the cart holds of the item"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The cart holds the item, priced again, committed with this receipt"}}
     - {name: set_quantity, label: Set a Line's Quantity, permission: write, hidden: true,
        params: [{name: line, label: Line, required: true, description: "The cart line's id"},
                 {name: qty, label: Quantity, required: true, description: "A decimal as text; 0 takes the line off"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The line has the quantity (or is gone), the cart priced again, committed with this receipt"}}
     - {name: set_details, label: Set Contact and Addresses, permission: write, hidden: true,
        # Not secret: a store takes a shopper's details with the vault closed (a secret parameter's receipt needs it), and
        # the cart's own history holds what it changed to anyway.
        params: [{name: details, label: Details, type: text, required: true,
                  description: "A JSON object: email, phone, name, notes, reminder_consent, billing_same_as_shipping, shipping_address and billing_address ({line1, line2, city, state, postal_code, country}). Keys left out stay as they are"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The cart carries the details and is priced for where it goes, committed with this receipt"}}
     - {name: apply_code, label: Apply a Code, permission: write, hidden: true,
        params: [{name: code, label: Code, required: true, description: "The store's coupon or a promotion code"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The code is on the cart and took something off, committed with this receipt"}}
     - {name: remove_code, label: Remove a Code, permission: write, hidden: true,
        params: [{name: code, label: Code, description: "The code to take off; empty: the store's coupon"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The code is off the cart, priced again, committed with this receipt"}}
     - {name: set_shipping, label: Choose Delivery, permission: write, hidden: true,
        params: [{name: shipping_method, label: Delivery Method, type: link, to: ShippingRule, required: true}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The cart is delivered by the method, priced again, committed with this receipt"}}
     - {name: identify, label: Say Whose Cart It Is, permission: write, hidden: true,
        params: [{name: email, label: Shopper's Email, secret: true, description: "The email the shopper proved by signing in; empty: the cart is a guest's again"}],
-       contract: {effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {id: {type: string, format: uuid, x-ferrum-link: ShoppingCart}, status: {type: string}, item_count: {type: string}, rounded_total: {type: string}, currency: {type: string, description: "ISO code"}}},
                   completion: "The cart names the shopper and the customer linked to that email, and is priced for them, committed with this receipt"}}
     # Cash on delivery asks for a phone check when the store says so and Telecom is installed (src/otp.rs).
     - {name: request_phone_check, label: Send a Code to My Phone, permission: write, hidden: true,
        params: [{name: channel, label: Channel, type: select, options: [sms, whatsapp], description: "How the code goes: text by default"}],
-       contract: {effect: external_effect, unknown_outcome: manual, retention_days: 30,
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: external_effect, unknown_outcome: manual, retention_days: 30,
                   returns: {type: object, properties: {verification: {type: string, format: uuid}, state: {type: string}}},
                   completion: "A verification of the cart's phone is asked of Telecom for cash on delivery, committed with this receipt; the code leaves after the commit"}}
     - {name: check_phone, label: Check the Code, permission: write, hidden: true,
        params: [{name: code, label: Code, required: true, secret: true, description: "The digits the shopper was sent"}],
-       contract: {effect: transactional_action, retention_days: 30,
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30,
                   returns: {type: object, properties: {approved: {type: boolean}, state: {type: string}}},
                   completion: "One attempt at the code is made with Telecom; the cart's phone is approved for cash on delivery once, or the attempt counts against five"}}
     - {name: checkout, label: Check Out, permission: write, hidden: true,
@@ -141,7 +142,7 @@
                 {name: gift_card_code, label: Gift Card Code, secret: true},
                 {name: gift_card_pin, label: Gift Card PIN, secret: true},
                 {name: client_key, label: Caller's Key, required: true, description: "8 to 200 visible characters, kept on the cart: checking the cart out again with it answers the order made, with another is refused"}],
-       contract: {effect: external_effect, unknown_outcome: manual,
+       contract: {agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: false, decides: false}, effect: external_effect, unknown_outcome: manual,
                   returns: {type: object, properties: {
                     id: {type: string, format: uuid, x-ferrum-link: ShoppingCart},
                     sales_order: {type: string, format: uuid, x-ferrum-link: SalesOrder}, number: {type: string},

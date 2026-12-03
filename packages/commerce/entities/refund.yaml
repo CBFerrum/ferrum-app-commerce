@@ -4,6 +4,7 @@
   module: commerce
   title_field: reason
   description: "Why goods come back or a payment is sent back. The person asking for a refund picks one."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: reason, type: data, required: true, unique: true, max_length: 140, in_list: true}
     - {name: restock, type: check, default: true, in_list: true, description: "Goods returned for this reason can usually be sold again (the person can still say they cannot)"}
@@ -29,6 +30,7 @@
   numbering: {template: "REFUND-{YYYY}-{seq:5}"}
   search_fields: [order_number, refund_reference]
   description: "Money sent back for a web order: goods that came back (a return: the goods go back into stock and the invoice is credited) or an order cancelled before it shipped; or part of a payment of an invoice, as another app decides (a booking's deposit). A person approves it, the gateway the money came through carries it out, and the books follow."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
     - {name: sales_order, type: link, to: SalesOrder, in_list: true, in_filter: true}
@@ -74,12 +76,12 @@
     - {label: Payment, fields: [payment_request, gateway, payment_reference, requested_by, approved_by, approved_at, refund_reference, refunded_at, refund_error, decision_note]}
     - {label: Books, collapsible: true, fields: [booked, booking_error, delivery_note, credit_note, journal_entry, payment_entry]}
   actions:
-    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", confirm: "Send this money back? The gateway the order was paid with carries it out."}
-    - {name: decline, label: Decline, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", params: [{name: note, label: Why, type: text}]}
-    - {name: mark_refunded, label: Refunded Another Way, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Approved' || doc.status == 'Refund Failed'", params: [{name: refund_reference, label: Reference, type: data}, {name: note, label: How it was refunded, type: text, required: true}]}
+    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", confirm: "Send this money back? The gateway the order was paid with carries it out.", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
+    - {name: decline, label: Decline, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Refund Failed'", params: [{name: note, label: Why, type: text}], contract: {agent: {money: false, destructive: false, decides: true}}}
+    - {name: mark_refunded, label: Refunded Another Way, permission: write, condition: "doc.status == 'Requested' || doc.status == 'Approved' || doc.status == 'Refund Failed'", params: [{name: refund_reference, label: Reference, type: data}, {name: note, label: How it was refunded, type: text, required: true}], contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: true}}}
     - {name: refund_done, label: Refund Done, permission: write, hidden: true}
     - {name: refund_failed, label: Refund Failed, permission: write, hidden: true}
-    - {name: post_books, label: Post to the Books, permission: write, condition: "doc.status == 'Refunded' && !doc.booked"}
+    - {name: post_books, label: Post to the Books, permission: write, condition: "doc.status == 'Refunded' && !doc.booked", contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}}}
   list: {columns: [number, order_number, kind, amount, gateway, status], sort: created_at desc}
 
 - name: ReturnRequestLine
@@ -100,6 +102,7 @@
   numbering: {template: "RETURN-{YYYY}-{seq:5}"}
   search_fields: [order_number, email]
   description: "A shopper asks to send goods back (from the link in their order confirmation, within the store's window). The desk approves or declines; once the goods are in, Receive Goods makes the refund, which credits the invoice and goes back to the payment or as store credit."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
     - {name: sales_order, type: link, to: SalesOrder, required: true, read_only: true, in_list: true, in_filter: true}
@@ -123,8 +126,8 @@
     - {label: Goods, fields: [lines]}
     - {label: Terms, fields: [resolution, shipping_paid_by, restocking_fee_percent, decision_note, decided_by, refund]}
   actions:
-    - {name: approve_return, label: Approve Return, permission: write, condition: "doc.status == 'Requested'", params: [{name: note, label: "What the shopper is told", type: text}]}
-    - {name: decline_return, label: Decline Return, permission: write, condition: "doc.status == 'Requested'", params: [{name: note, label: Why, type: text, required: true}]}
+    - {name: approve_return, label: Approve Return, permission: write, condition: "doc.status == 'Requested'", params: [{name: note, label: "What the shopper is told", type: text}], contract: {agent: {money: false, destructive: false, decides: true}}}
+    - {name: decline_return, label: Decline Return, permission: write, condition: "doc.status == 'Requested'", params: [{name: note, label: Why, type: text, required: true}], contract: {agent: {money: false, destructive: false, decides: true}}}
     - {name: receive_return, label: Receive Goods, permission: write, condition: "doc.status == 'Approved'",
-       confirm: "The goods are here: ask for the refund (it credits the invoice and goes back as the terms say, once a person approves it)."}
+       confirm: "The goods are here: ask for the refund (it credits the invoice and goes back as the terms say, once a person approves it).", contract: {agent: {money: false, destructive: false, decides: false}}}
   list: {columns: [number, order_number, email, status, requested_at], sort: created_at desc}

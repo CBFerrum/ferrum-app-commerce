@@ -8,6 +8,7 @@
   numbering: {template: "PAYREQ-{YYYY}-{seq:5}"}
   description: "A request to pay a web order (or an invoice). Gateway plugins subscribe to PaymentRequest.submitted, write payment_url with set_gateway_details and confirm with mark_paid or mark_failed."
   search_fields: [gateway_reference]
+  agent: {money: false, decides: false, sends: false, external: [submit]}
   fields:
     - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
     - {name: sales_order, type: link, to: SalesOrder, read_only: true, in_filter: true}
@@ -41,6 +42,7 @@
       params:
         - {name: payment_url, type: data, label: Payment Link, description: "Where the payer pays: an https:// address"}
         - {name: gateway_reference, type: data, label: Gateway Reference}
+      contract: {agent: {money: false, destructive: false, decides: false}}
     - name: mark_paid
       label: Mark Paid
       docstatus: [1]
@@ -50,6 +52,7 @@
         - {name: amount, type: data, label: Amount Received, required: true, description: "The amount requested: another amount is refunded, not booked"}
         - {name: currency, type: link, to: Currency, label: Currency, required: true}
         - {name: gateway_reference, type: data, label: Gateway Reference, description: "The payment's reference at the gateway or bank"}
+      contract: {agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}}
     - name: mark_failed
       label: Mark Failed
       docstatus: [1]
@@ -57,6 +60,7 @@
       params:
         - {name: reason, type: text, label: Reason}
         - {name: gateway_reference, type: data, label: Gateway Reference}
+      contract: {agent: {money: false, destructive: true, decides: false}}
     - {name: report_exception, label: Report Exception, docstatus: [1, 2], permission: write, hidden: true}
     # For other apps (Bookings' deposits, LMS's courses), through the platform's gate: not a button (src/payment.rs, `refund`).
     - name: refund
@@ -72,6 +76,7 @@
         effect: transactional_action
         returns: {type: object, properties: {refund: {type: string, format: uuid}, amount: {type: string}}}
         completion: "A refund in state Requested for part or all of a paid request, committed with this receipt; a person approves it and the gateway sends the money after the commit"
+        agent: {money: {amount: doc.amount, currency: doc.currency}, destructive: false, decides: false}
   list: {columns: [number, order_number, gateway, amount, status], sort: created_at desc}
 
 - name: PaymentException
@@ -81,6 +86,7 @@
   title_field: gateway_reference
   description: "Money a gateway took that could not be booked: the request had closed, or the amount changed. It stays open until someone approves a refund, which the gateway carries out, or records how it was settled."
   search_fields: [gateway_reference]
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: gateway, type: data, required: true, read_only: true, max_length: 40, in_list: true, in_filter: true}
     - {name: gateway_reference, type: data, required: true, read_only: true, max_length: 200, in_list: true}
@@ -96,8 +102,8 @@
     - {name: note, type: text, read_only: true, max_length: 2000, no_copy: true}
   unique: [[gateway, gateway_reference]]
   actions:
-    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Open' || doc.status == 'Refund Failed'", confirm: "Refund this payment at the gateway? This sends the money back."}
-    - {name: resolve, label: Settled Another Way, permission: write, condition: "doc.status == 'Open' || doc.status == 'Refund Failed'", params: [{name: note, label: How it was settled, type: text, required: true}]}
+    - {name: approve_refund, label: Approve Refund, permission: write, condition: "doc.status == 'Open' || doc.status == 'Refund Failed'", confirm: "Refund this payment at the gateway? This sends the money back.", contract: {agent: {money: {amount: doc.amount, currency: doc.currency_code}, destructive: false, decides: true}}}
+    - {name: resolve, label: Settled Another Way, permission: write, condition: "doc.status == 'Open' || doc.status == 'Refund Failed'", params: [{name: note, label: How it was settled, type: text, required: true}], contract: {agent: {money: false, destructive: false, decides: true}}}
     - {name: refund_done, label: Refund Done, permission: write, hidden: true}
     - {name: refund_failed, label: Refund Failed, permission: write, hidden: true}
   list: {columns: [gateway_reference, gateway, amount, currency_code, status], sort: created_at desc}

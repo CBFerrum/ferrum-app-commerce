@@ -31,6 +31,7 @@
   kind: master
   module: commerce
   title_field: label
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: label, type: data, required: true, max_length: 140, in_list: true, description: "Shown to customers, e.g. Standard delivery (3-5 days)"}
     - {name: enabled, type: check, default: true, in_list: true, in_filter: true}
