@@ -102,6 +102,17 @@ overlays:
       - {op: add_action, action: {name: web_tracking_link, label: Tracking Link, docstatus: [1, 2], permission: read, read_only: true, condition: "doc.commerce_web_order",
           contract: {effect: query, returns: {type: object, properties: {link: {type: [string, "null"], description: "The shopper's tracking link: a bearer credential to the order"}}},
             completion: "The order's tracking link, made now"}}}
+      # A web order tracked and paid again by a custom frontend or an agent (A11, COM-API-1): anyone holding the order
+      # (the customer door's order handle, platform API-4); staff and agents on what their roles reach today.
+      - {op: add_action, action: {name: track, label: Track the Order, docstatus: [1, 2], permission: read, read_only: true, hidden: true, condition: "doc.commerce_web_order",
+          contract: {effect: query, audience: anyone, completion: "The order's status, fulfilment, payments, lines and tracking; never a provider's reference",
+            returns: {type: object, properties: {number: {type: string}, status: {type: string}, fulfilment: {type: string}, payment_status: {type: [string, "null"]}}}}}}
+      - {op: add_action, action: {name: pay, label: Pay the Order, docstatus: [1], permission: read, hidden: true, condition: "doc.commerce_web_order",
+          params: [{name: payment_method, label: Payment Method, required: true}, {name: return_url, label: Return Address}],
+          contract: {effect: transactional_action, audience: anyone, answer_once: {fields: [pay_url], then: "Pay again to be given a link"},
+            completion: "A payment asked of Payments for what the order still owes (or the live one of this method), committed with this receipt",
+            returns: {type: object, properties: {payment: {type: [string, "null"]}, status: {type: [string, "null"]}, pay_url: {type: [string, "null"]}}},
+            agent: {money: {amount: doc.rounded_total, currency: doc.currency}, destructive: false, decides: false}}}}
   - entity: DeliveryNote
     ops:
       - {op: add_field, field: {name: commerce_tracking_number, type: data, label: Tracking Number, max_length: 120, description: "Shown to the shopper on the order page"}}

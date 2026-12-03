@@ -4203,7 +4203,8 @@ async fn checkout_operation() {
     let c = catalog.iter().find(|c| c.id == CHECKOUT).expect("checkout is in the catalog");
     assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("external_effect"));
     assert_eq!(c.permissions, vec!["ShoppingCart:write".to_string()]);
-    assert_eq!(c.input["properties"]["params"]["required"], json!(["client_key"]));
+    // COM-API-1: through the gate the operation's own key stands in for the client key, which is no longer required.
+    assert!(c.input["properties"]["params"]["required"].as_array().is_none_or(|r| !r.contains(&json!("client_key"))));
     assert_eq!(returns(&c.output), ["currency", "id", "number", "payment", "rounded_total", "sales_order"]);
 
     // ───────────── an_agent_places_a_web_order ─────────────
@@ -5615,5 +5616,129 @@ fn the_storefronts_first_cart_needs_a_solved_challenge() {
         assert_eq!(t.count("ShoppingCart", json!({})).await, before, "and nothing was made");
         let more = t.cart(&token, "POST", "/cart/items", Some(json!({"item": "logo-tee"}))).await;
         assert!(more.is_ok(), "a cart that exists needs no guard: {more:?}");
+    });
+}
+
+// ───────────────────────────── COM-API-1: the store's operations for custom frontends and agents ─────────────────────────────
+
+/// An agent-style caller: an API key's context of a store manager (not at a screen).
+async fn agent(t: &T) -> Ctx {
+    let u =
+        t.k.create_user(&t.ctx, &format!("agent-{}@shop.test", Uuid::now_v7().simple()), "Agent", None, &["Website Manager".to_string()], false).await.unwrap();
+    t.k.load_ctx(t.ctx.tenant, u, None, "api".into()).await.unwrap()
+}
+
+async fn op(t: &T, who: &Ctx, capability: &str, input: Value, key: Option<&str>) -> ferrum_kernel::Result<ferrum_kernel::capability::Receipt> {
+    let mut inv = ferrum_kernel::capability::Invocation::new(capability, input);
+    if let Some(key) = key {
+        inv = inv.key(key);
+    }
+    t.k.invoke(who, inv).await
+}
+
+/// A cart started and filled by operations only.
+async fn agent_cart(t: &T, who: &Ctx, key: &str) -> String {
+    let started = op(t, who, "commerce.shopping_cart.start", json!({"params": {}}), Some(&format!("{key}:start"))).await.expect("started");
+    let cart = started.result["cart"].as_str().expect("a cart").to_string();
+    let on = |params: Value| json!({"id": cart, "params": params});
+    op(t, who, "commerce.shopping_cart.add_item", on(json!({"item": "blue-mug", "qty": "1"})), Some(&format!("{key}:add"))).await.expect("added");
+    op(t, who, "commerce.shopping_cart.set_details", on(json!({"details": details(GUEST, "Asha Rao", "IN").to_string()})), Some(&format!("{key}:details")))
+        .await
+        .expect("details");
+    cart
+}
+
+#[test]
+fn undeclared_cart_params_are_refused() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("api-params").await;
+        let who = agent(&t).await;
+        let started = op(&t, &who, "commerce.shopping_cart.start", json!({"params": {}}), Some("api-p-start")).await.expect("started");
+        let cart = started.result["cart"].as_str().unwrap().to_string();
+        let r =
+            op(&t, &who, "commerce.shopping_cart.add_item", json!({"id": cart, "params": {"item": "blue-mug", "qty": "1", "price": "1"}}), Some("api-p-add"))
+                .await;
+        assert!(r.is_err(), "a parameter the operation does not declare is refused: {r:?}");
+    });
+}
+
+#[test]
+fn the_storefronts_own_pages_answer_as_before() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("api-pages").await;
+        let who = agent(&t).await;
+        let page = t.get_pub("/store").await;
+        let api = op(&t, &who, "commerce.store_settings.storefront", json!({"params": {}}), None).await.expect("the storefront").result;
+        assert_eq!((api["name"].clone(), api["currency"].clone()), (page["name"].clone(), page["currency"].clone()));
+        let listing = op(&t, &who, "commerce.website_item.browse", json!({"params": {"limit": 48}}), None).await.expect("browsed").result;
+        let catalog = t.get_pub("/catalog").await;
+        assert_eq!(listing["items"].as_array().map(Vec::len), catalog["items"].as_array().map(Vec::len), "the same items as the storefront lists");
+    });
+}
+
+#[test]
+fn checkout_reaches_payments_through_call_tx_and_nothing_else() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("api-payments").await;
+        let who = agent(&t).await;
+        let cart = agent_cart(&t, &who, "api-pay").await;
+        let done = op(
+            &t,
+            &who,
+            "commerce.shopping_cart.checkout",
+            json!({"id": cart, "params": {"payment_method": "fakepay", "accept_terms": true}}),
+            Some("api-pay-checkout"),
+        )
+        .await
+        .expect("checked out");
+        let so: Uuid = done.result["sales_order"].as_str().unwrap().parse().unwrap();
+        let pays = intents_of(&t, so).await;
+        assert_eq!(pays.len(), 1);
+        assert_eq!(pays[0]["requested_by_app"], json!("commerce"), "asked by Commerce through Payments' operation (call_tx), owned by it");
+    });
+}
+
+#[test]
+fn checkout_answers_only_its_returns_and_pay_url_once() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("api-once").await;
+        let who = agent(&t).await;
+        let cart = agent_cart(&t, &who, "api-once").await;
+        let input = json!({"id": cart, "params": {"payment_method": "fakepay", "accept_terms": true}});
+        let first = op(&t, &who, "commerce.shopping_cart.checkout", input.clone(), Some("api-once-checkout")).await.expect("checked out");
+        let keys: std::collections::BTreeSet<&str> = first.result.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(keys.iter().all(|k| ["id", "sales_order", "number", "payment", "pay_url", "rounded_total", "currency"].contains(k)), "{keys:?}");
+        let again = op(&t, &who, "commerce.shopping_cart.checkout", input, Some("api-once-checkout")).await.expect("answered again");
+        assert!(again.repeated, "the same key answers the same order");
+        assert!(again.result.get("pay_url").is_none_or(Value::is_null), "the pay link is given once: {}", again.result);
+    });
+}
+
+#[test]
+fn an_agent_shops_end_to_end() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("api-agent").await;
+        let who = agent(&t).await;
+        let cart = agent_cart(&t, &who, "api-agent").await;
+        let options = op(&t, &who, "commerce.shopping_cart.shipping_options", json!({"id": cart}), None).await.expect("options").result;
+        let rule = options["options"][0]["id"].as_str().map(str::to_string);
+        if let Some(rule) = rule {
+            op(&t, &who, "commerce.shopping_cart.set_shipping", json!({"id": cart, "params": {"shipping_method": rule}}), Some("api-agent-ship"))
+                .await
+                .expect("delivery chosen");
+        }
+        let done = op(
+            &t,
+            &who,
+            "commerce.shopping_cart.checkout",
+            json!({"id": cart, "params": {"payment_method": "Cash on Delivery", "accept_terms": true}}),
+            Some("api-agent-checkout"),
+        )
+        .await
+        .expect("ordered");
+        let so = done.result["sales_order"].as_str().unwrap().to_string();
+        let tracked = op(&t, &who, "commerce.sales_order.track", json!({"id": so}), None).await.expect("tracked").result;
+        assert_eq!(tracked["number"], done.result["number"]);
+        assert!(!tracked.to_string().contains("provider_ref"), "never a provider's reference");
     });
 }

@@ -73,3 +73,19 @@
     - {label: Checkout, fields: [allow_guest_checkout, default_customer_group, allowed_countries, shipping_item, payment_methods, cancel_unpaid_orders, sales_channel, gift_card_kind, store_languages]}
     - {label: After Sales, fields: [cancel_window_hours, cancel_refund, return_window_days, return_shipping_paid_by, restocking_fee_percent, refund_destination, store_credit_kind, out_for_delivery_words, after_sales_text, resend_per_day]}
     - {label: Limits, collapsible: true, fields: [max_qty_per_line, max_cart_lines, abandon_after_hours, cart_expiry_days]}
+  actions:
+    # What a custom storefront shows of the store (A11, COM-API-1): anyone, cached five minutes.
+    - name: storefront
+      label: The Storefront
+      collection: true
+      read_only: true
+      permission: read
+      hidden: true
+      params: [{name: language, label: Language, type: data}]
+      contract:
+        effect: query
+        audience: anyone
+        cache: 300
+        completion: "What the storefront shows of the store: its name, currency, payment methods and countries"
+        returns: {type: object, properties: {name: {type: string}, currency: {type: string}, guest_checkout: {type: boolean},
+                  payment_methods: {type: array, items: {type: object, properties: {gateway: {type: string}, label: {type: string}, online: {type: boolean}}}}}}

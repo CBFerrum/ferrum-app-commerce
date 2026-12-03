@@ -16,6 +16,7 @@
 // ("queries overflow the depth limit"); a debug build does not, so only the image showed it.
 #![recursion_limit = "256"]
 
+mod api;
 mod cart;
 mod catalog;
 mod checkout;
@@ -72,6 +73,11 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("SalesOrder", Arc::new(payment::WebOrderHook))
         .register("SalesInvoice", Arc::new(payment::AdvanceHook))
         .register("PaymentEntry", Arc::new(payment::PaymentEntryHook))
+        // The store's operations for custom frontends and agents (A11, COM-API-1).
+        .register("StoreSettings", Arc::new(api::StoreApi))
+        .register("WebsiteItem", Arc::new(api::ItemApi))
+        .register("ShoppingCart", Arc::new(api::CartApi))
+        .register("SalesOrder", Arc::new(api::OrderApi))
         .add_event_sink(Arc::new(sink::PaymentEvents));
     // The connector with Finance: only where Store Subscriptions is installed.
     hooks.scoped(&[subscriptions::PACKAGE.to_string()], |h| {

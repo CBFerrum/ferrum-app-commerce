@@ -17,6 +17,8 @@
     - {name: seo_title, type: data, max_length: 200, label: SEO Title}
     - {name: seo_description, type: data, max_length: 500, label: SEO Description}
   list: {columns: [category_name, slug, parent_category, published], sort: category_name asc}
+  # A custom storefront lists the categories (A11, COM-API-1): anyone, cached five minutes.
+  api: {list: {audience: anyone, fields: [category_name, slug, parent_category, image], filters: [slug, parent_category], sort: [category_name asc], limit: 200, cache: 300}}
 
 - name: WebsiteItemImage
   label: Website Item Image
@@ -99,6 +101,41 @@
     - {label: SEO, collapsible: true, fields: [seo_title, seo_description]}
     - {label: Reviews, collapsible: true, fields: [rating_average, review_count]}
   actions:
+    # A custom storefront's listing and product page (A11, COM-API-1): anyone, cached a minute.
+    - name: browse
+      label: Browse the Store
+      collection: true
+      read_only: true
+      permission: read
+      hidden: true
+      params:
+        - {name: category, label: Category, type: data}
+        - {name: q, label: Search, type: data}
+        - {name: min_price, label: Lowest Price, type: data}
+        - {name: max_price, label: Highest Price, type: data}
+        - {name: in_stock, label: In Stock Only, type: check}
+        - {name: sort, label: Sort, type: data}
+        - {name: limit, label: How Many, type: int}
+        - {name: cursor, label: Next Page, type: data}
+        - {name: language, label: Language, type: data}
+      contract:
+        effect: query
+        audience: anyone
+        cache: 60
+        completion: "A page of the store's published items, as the storefront lists them, and the next page's cursor"
+        returns: {type: object, properties: {items: {type: array, items: {type: object, properties: {slug: {type: string}, title: {type: string}, price: {type: [string, "null"]}, in_stock: {type: boolean}}}}, next_cursor: {type: [string, "null"]}, currency: {type: string}}}
+    - name: detail
+      label: The Item's Page
+      read_only: true
+      permission: read
+      hidden: true
+      params: [{name: language, label: Language, type: data}]
+      contract:
+        effect: query
+        audience: anyone
+        cache: 60
+        completion: "The item as its page shows it: price, variants and whether it is in stock"
+        returns: {type: object, properties: {slug: {type: string}, title: {type: string}, price: {type: [string, "null"]}, in_stock: {type: boolean}}}
     - {name: generate_variants, label: Generate Variants, permission: write, condition: "doc.variant_of == null",
        confirm: "Make the combinations as ERP's item variants (the missing ones), each with a website item and the price of this one?",
        params: [{name: options, label: Options, type: list, max_items: 90, required: true, description: "What it comes in: one row for each value, e.g. Size S, Size M, Colour Red",
@@ -114,13 +151,15 @@
                 {name: name, label: Reviewer's Name, required: true, secret: true},
                 {name: email, label: Reviewer's Email, required: true, secret: true},
                 {name: customer, label: Customer, type: link, to: Customer, description: "Only for a reviewer who proved the email (signed in): the customer linked to it"}],
-       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, returns: {type: object, properties: {review: {type: string, format: uuid, x-ferrum-link: ItemReview}, status: {type: string}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, audience: anyone, guard: {scope: commerce.review}, returns: {type: object, properties: {review: {type: string, format: uuid, x-ferrum-link: ItemReview}, status: {type: string}}},
                   completion: "A Pending review of the item exists, committed with this receipt; it shows once a manager approves it"}}
     - {name: stock_alert, label: Tell Me When It Is Back, permission: read, hidden: true,
        params: [{name: email, label: Email, required: true, secret: true}],
-       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, retention_days: 30, returns: {type: object, properties: {status: {type: string}, alert: {type: [string, "null"], format: uuid, x-ferrum-link: StockAlert}}},
+       contract: {agent: {money: false, destructive: false, decides: false}, effect: transactional_action, audience: anyone, guard: {scope: commerce.stock_alert}, retention_days: 30, returns: {type: object, properties: {status: {type: string}, alert: {type: [string, "null"], format: uuid, x-ferrum-link: StockAlert}}},
                   completion: "The address waits to be told once when the item is back (or already did), committed with this receipt; the mail is sent by the store's upkeep"}}
   list: {columns: [title, item, slug, published, ranking], sort: title asc}
+  # A product by its slug (A11): anyone, cached a minute.
+  api: {list: {audience: anyone, fields: [title, slug], filters: [slug], limit: 1, cache: 60}}
 
 - name: ItemReview
   label: Item Review

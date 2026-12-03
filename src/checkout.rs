@@ -314,8 +314,10 @@ async fn create_order(k: &Kernel, ctx: &Ctx, tx: &mut Tx, store: &Store, cart: &
 /// `client_key` is kept on the cart: checking it out again with the same key answers the order made, with another is
 /// refused. Any refusal after a write returns the error, and the caller's transaction takes it all back.
 pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<Value> {
-    let client_key = match params.get("client_key").and_then(Value::as_str) {
-        Some(key) if valid_key(key) => key.to_string(),
+    // The storefront passes its own key; through the gate (a custom frontend, an agent) the gate's effect key is it.
+    let given = params.get("client_key").and_then(Value::as_str).map(str::to_string).or_else(|| hc.ctx.effect_key.as_deref().map(str::to_string));
+    let client_key = match given {
+        Some(key) if valid_key(&key) => key,
         _ => return Err(Error::field("idempotency_key", "send an Idempotency-Key of 8-200 characters")),
     };
     let expected = match params.get("expected_total") {
@@ -540,12 +542,18 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
     }
     crate::tell::message(k, tx, ctx, "commerce.order_placed", so_id, s(&cart, "email"), values, secret).await?;
     let payment = request.as_ref().map(|p| p.id.to_string());
-    Ok(placed(cart_id, &so, payment.as_deref(), &store))
+    Ok(placed_paying(cart_id, &so, payment.as_deref(), request.as_ref().and_then(|p| p.pay_url.as_deref()), &store))
 }
 
 /// What checking out answers: the cart, its order and what is left to pay, as the contract declares.
 fn placed(cart: Uuid, so: &Doc, payment: Option<&str>, store: &Store) -> Value {
+    placed_paying(cart, so, payment, None, store)
+}
+
+/// The same, with where the payer pays (given once: the contract's `answer_once`).
+fn placed_paying(cart: Uuid, so: &Doc, payment: Option<&str>, pay_url: Option<&str>, store: &Store) -> Value {
     json!({
+        "pay_url": pay_url,
         "id": cart,
         "sales_order": s(so, "id"),
         "number": s(so, "number"),
