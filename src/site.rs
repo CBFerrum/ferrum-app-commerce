@@ -449,12 +449,19 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
             tx.commit().await?;
             ok(out)
         }
-        ("POST", ["subscriptions", number, "cancel"]) => {
+        // Cancel (always at the end of the period paid for), change plans (from the next period), keep: each Finance's
+        // operation, run as the shopper (Finance applies its customer rules), once per Idempotency-Key.
+        ("POST", ["subscriptions", number, op @ ("cancel" | "plan" | "keep")]) => {
             let user = r.signed_in()?;
             subscribed(&r.ctx)?;
+            let key = match r.header("idempotency-key") {
+                Some(key) if checkout::valid_key(key) => key.to_string(),
+                _ => return Err(Error::field("idempotency_key", "send an Idempotency-Key")),
+            };
+            let body = r.body()?;
             ok(with_retry(|| async {
                 let mut tx = k.db.tenant_tx(r.ctx.tenant).await?;
-                let out = subscriptions::cancel(k, &r.ctx, &mut tx, user, number).await?;
+                let out = subscriptions::shopper_op(k, &r.ctx, &mut tx, user, number, op, &body, &key).await?;
                 tx.commit().await?;
                 Ok(out)
             })
@@ -468,11 +475,16 @@ async fn route(k: &Kernel, r: &Req<'_>) -> Result<(u16, Value)> {
             ok(with_retry(|| async {
                 let mut tx = k.db.tenant_tx(r.ctx.tenant).await?;
                 let store = Store::load(k, &r.ctx, &mut tx).await?;
-                let out = subscriptions::pay(k, &r.ctx, &mut tx, &store, user, number, &invoice, &gateway).await?;
+                let out = subscriptions::pay(k, &r.ctx, &mut tx, &store, user, number, &invoice, &gateway).await;
+                // The void of an earlier payment on another method is kept even though nothing new is asked yet.
                 tx.commit().await?;
-                Ok(out)
+                out
             })
-            .await?)
+            .await
+            .or_else(|e| match e {
+                Error::Conflict(m) if m == orders::CLOSING => Ok(json!({"retry": true, "reason": m})),
+                e => Err(e),
+            })?)
         }
         ("POST", ["orders", number, "pay"]) => {
             r.signed_in()?;

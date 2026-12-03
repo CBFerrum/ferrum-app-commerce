@@ -439,6 +439,9 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
         None => Decimal::ZERO,
     };
     let rest = d(&so, "rounded_total") - by_card;
+    // S3-7: a signed-in shopper (their own customer, on the store's host) may keep the method for renewals; Payments
+    // saves it only where the account saves methods.
+    let save_method = params.get("save_method").and_then(Value::as_bool).unwrap_or(false) && person.outside && proven.is_some();
     let request = match &method {
         // Asked of Payments as the checkout's caller, so an outside shopper stays outside there.
         Some(m) if rest > Decimal::ZERO => Some(
@@ -448,7 +451,7 @@ pub async fn place(hc: &mut HookCtx<'_>, cart: &Doc, params: &Value) -> Result<V
                 tx,
                 &store,
                 &so,
-                payments::Ask { method: m, amount: rest, purpose: "order".into(), n: 1, return_url, invoice: None, save_method: false },
+                payments::Ask { method: m, amount: rest, purpose: "order".into(), n: 1, return_url, invoice: None, save_method },
             )
             .await?,
         ),

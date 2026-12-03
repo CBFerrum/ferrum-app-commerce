@@ -136,6 +136,7 @@
     - {name: checkout, label: Check Out, permission: write, hidden: true,
        params: [{name: payment_method, label: Payment Method, description: "One of the store's payment methods, by its gateway's name; empty only when a gift card pays all of it"},
                 {name: accept_terms, label: Terms Accepted, type: check},
+                {name: save_method, label: Save My Payment Method for Renewals, type: check, description: "A signed-in shopper buying a subscription: Payments keeps the method so Finance collects renewals"},
                 {name: expected_total, label: Total the Buyer Saw, description: "A decimal as text: refused when the cart now comes to another total"},
                 {name: return_url, label: Return Address, description: "Where the gateway sends the shopper back: an address under the store's own"},
                 {name: details, label: Details, type: text, secret: true, description: "As set_details takes them, applied first"},

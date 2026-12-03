@@ -18,6 +18,12 @@ Needs Payments 0.3.1 or later (it is now required), ERP 0.34.0 or later.
 - **The desk shows payments from Payments (M2).** The order page lists the order's payments from Payments (a link to
   each for whoever may read it); the payment exceptions screen is gone (unwanted money is returned by Payments); the
   refund's line says "Sent to Payments", "Waiting for approval in Payments" or why it failed.
+- **Store subscriptions through Finance's operations (S3-7).** A web order starts its subscriptions with
+  `finance.subscription.create` (the first period prepaid, not invoiced), cancels them with `cancel_subscription`;
+  a shopper cancels (always at the period's end), changes plans or keeps a subscription from the store, each through
+  Finance's operation with its customer rules and an Idempotency-Key; renewals are asked of Payments unless Finance
+  collects them itself (autopay, turned on when the first payment saved a method). `ferrum_app_commerce::entitled` is
+  replaced by `holds` (Finance's `subscription_access.holds`). Store Subscriptions 0.2.0 needs Finance 0.14.
 
 ## 0.20.1
 

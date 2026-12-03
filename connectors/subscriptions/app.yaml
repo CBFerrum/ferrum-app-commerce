@@ -12,6 +12,6 @@ homepage: https://github.com/CBFerrum/ferrum-app-commerce
 support: https://github.com/CBFerrum/ferrum-app-commerce/issues
 runtime: native
 platform: ">=0.4.0, <0.5"
-requires: {commerce: ">=0.6", finance: ">=0.3"}
+requires: {commerce: ">=0.21", finance: ">=0.14"}
 packages: [commerce_subscriptions]
 uninstall: ask

@@ -4,6 +4,14 @@ label: Store Subscriptions
 description: Subscriptions sold in the online store - a website item sold as a Finance plan, the web order paying the first period, each renewal invoice paid through the store's payment methods, and the customer's own subscriptions in the portal.
 depends: [commerce, finance]
 field_prefix: csub_
+# Finance's subscription operations the store calls through the platform's gate (src/subscriptions.rs).
+uses:
+  - {capability: finance.subscription.create, version: "^0.3"}
+  - {capability: finance.subscription.update, version: "^0.3"}
+  - {capability: finance.subscription.change_plans, version: "^0.3"}
+  - {capability: finance.subscription.cancel_subscription, version: "^0.3"}
+  - {capability: finance.subscription.keep_subscription, version: "^0.3"}
+  - {capability: finance.subscription_access.holds, version: "^0.3"}
 
 overlays:
   - entity: WebsiteItem
@@ -14,5 +22,5 @@ overlays:
     ops:
       - {op: add_field, column: true, field: {name: csub_sales_order, type: link, to: SalesOrder, label: Web Order, read_only: true, in_filter: true, description: The web order that started it}}
       - {op: add_field, column: true, field: {name: csub_payment_method, type: data, label: Renewal Payment Method, read_only: true, max_length: 40,
-          description: "Each renewal invoice gets a payment request through this store payment method"}}
+          description: "The store method renewals are asked through when Finance does not collect them itself"}}
       - {op: add_field, column: true, field: {name: csub_email, type: email, label: Renewal Email, read_only: true, description: Where the store sends what renewals ask}}

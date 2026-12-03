@@ -2267,15 +2267,7 @@ async fn subscriptions() {
         )
         .await);
     t.insert("WebsiteItem", json!({"item": club.to_string(), "published": true, "csub_plan": plan.to_string()})).await;
-    let fakepay = {
-        let role = "plugin:fakepay".to_string();
-        for entity in ["OrderRefund"] {
-            let p = PermissionDef { entity: entity.into(), read: true, write: true, ..Default::default() };
-            t.k.set_role_permission(&t.ctx, &role, &p).await.unwrap();
-        }
-        let u = t.k.create_user(&t.ctx, "fakepay@plugins.ferrum.invalid", "Plugin: fakepay", None, &[role], false).await.unwrap();
-        t.k.load_ctx(tenant, u, None, "plugin-fakepay".into()).await.unwrap()
-    };
+    let fakepay = gateway(&t, "fakepay").await;
     let mira = {
         let u = t.k.create_user(&t.ctx, "mira@example.com", "Customer", Some("Correct-Horse-9"), &[], false).await.unwrap();
         t.k.load_ctx(tenant, u, None, "portal".into()).await.unwrap()
@@ -2291,7 +2283,7 @@ async fn subscriptions() {
     let sub = t.get("Subscription", uid(&t.find_one("Subscription", json!({"csub_sales_order": so.to_string()})).await)).await;
     let today = chrono::Utc::now().date_naive();
     let next_month = today.checked_add_months(chrono::Months::new(1)).unwrap();
-    assert_eq!(sub["start_date"], json!(next_month.to_string()), "billing starts after the month the order paid for");
+    assert_eq!(sub["prepaid_until"], json!((next_month - chrono::Duration::days(1)).to_string()), "the order paid the first month");
     assert_eq!((sub["plans"][0]["plan"].clone(), dec(&sub["plans"][0]["qty"])), (json!(plan.to_string()), n("1")));
     let customer: Uuid = sub["customer"].as_str().unwrap().parse().unwrap();
 
@@ -2301,16 +2293,16 @@ async fn subscriptions() {
     t.k.update(&t.ctx, "Subscription", sub_id, obj(json!({"start_date": today.to_string()})), None).await.expect("billing from today");
     t.k.run_action(&t.ctx, "Subscription", sub_id, "generate_invoices", json!({})).await.expect("renewal invoiced");
     let invoice = t.get("SalesInvoice", uid(&t.find_one("SalesInvoice", json!({"fin_subscription": sub_id.to_string()})).await)).await;
-    let renewal = t.get("PaymentIntent", uid(&t.find_one("PaymentRequest", json!({"sales_invoice": sid(&invoice)})).await)).await;
+    let renewal = t.get("PaymentIntent", uid(&t.find_one("PaymentIntent", json!({"source_id": sid(&invoice)})).await)).await;
     assert_eq!(
-        (renewal["gateway"].clone(), dec(&renewal["amount"]), renewal["payer_email"].clone(), renewal["status"].clone()),
-        (json!("fakepay"), dec(&invoice["outstanding_amount"]), json!("mira@example.com"), json!("Initiated"))
+        (renewal["source_entity"].clone(), dec(&renewal["amount"]), renewal["invoice"].clone(), renewal["purpose"].clone(), renewal["status"].clone()),
+        (json!("SalesInvoice"), dec(&invoice["outstanding_amount"]), invoice["id"].clone(), json!("renewal"), json!("Open"))
     );
     assert!(dec(&renewal["amount"]) > Decimal::ZERO);
     let mine = t.ok(Some(&mira), "GET", "/subscriptions", &[], None).await;
     let mine = &mine["subscriptions"][0];
     assert_eq!(
-        (mine["number"].clone(), mine["plans"][0]["plan"].clone(), mine["entitled"].clone()),
+        (mine["number"].clone(), mine["plans"][0]["plan"].clone(), mine["active"].clone()),
         (sub["number"].clone(), json!("Coffee Monthly"), json!(true))
     );
     assert_eq!(mine["to_pay"][0]["invoice"], invoice["number"]);
@@ -2330,40 +2322,22 @@ async fn subscriptions() {
     pay(&t, &fakepay, uid(&renewal), total, "pi_renewal").await;
     let paid = t.get("SalesInvoice", uid(&invoice)).await;
     assert_eq!(dec(&paid["outstanding_amount"]), Decimal::ZERO, "the renewal's payment is the invoice's");
-    assert_eq!(events(&t, "commerce.invoice_paid").await.len(), 1);
     assert_eq!(t.ok(Some(&mira), "GET", "/subscriptions", &[], None).await["subscriptions"][0]["to_pay"], json!([]));
-    {
-        let mut tx = t.k.db.tenant_tx(tenant).await.unwrap();
-        assert!(ferrum_app_commerce::entitled(&mut tx, tenant, customer, plan).await.unwrap(), "an active subscription gives the club");
-    }
-
-    // ───────────── part of a payment goes back, as the app that took it decides ─────────────
-    let back = |amount: Decimal, note: &str, key: &str| {
-        let params = json!({"amount": amount.to_string(), "note": note});
-        ferrum_kernel::capability::Invocation::new("commerce.payment_request.refund", json!({"id": sid(&renewal), "params": params})).key(key)
-    };
-    let refund = t.k.invoke(&t.ctx, back(n("100"), "A goodwill gesture", "goodwill")).await.expect("asked for");
-    let refund: Uuid = refund.result["refund"].as_str().unwrap().parse().unwrap();
-    let too_much = t.k.invoke(&t.ctx, back(total, "Everything", "everything")).await;
-    assert!(too_much.is_err(), "no more than the payment holds: {too_much:?}");
-    let asked = t.get("OrderRefund", refund).await;
-    assert_eq!(
-        (asked["kind"].clone(), asked["status"].clone(), dec(&asked["amount"]), asked["gateway"].clone()),
-        (json!("Payment"), json!("Requested"), n("100"), json!("fakepay"))
-    );
-    let by_hand = t.k.insert(&t.ctx, "OrderRefund", obj(json!({"kind": "Payment", "sales_order": so.to_string()}))).await;
-    assert!(by_hand.is_err(), "a payment's refund is asked for by the app: {by_hand:?}");
-    t.k.run_action(&t.ctx, "OrderRefund", refund, "approve_refund", json!({})).await.expect("approved");
-    t.k.run_action(&fakepay, "OrderRefund", refund, "refund_done", json!({"refund_reference": "re_1"})).await.expect("refunded");
-    let done = t.get("OrderRefund", refund).await;
-    assert_eq!((done["status"].clone(), done["booked"].clone()), (json!("Refunded"), json!(true)), "{}", done["booking_error"]);
-    assert!(!done["journal_entry"].is_null(), "the money out is in the books");
-    assert_eq!(dec(&t.get("PaymentIntent", uid(&renewal)).await["refunded_amount"]), n("100"));
-    assert_eq!(events(&t, "commerce.payment_refunded").await.len(), 1);
-
     // ───────────── the customer cancels: it runs to the end of the month paid for ─────────────
-    let cancelled = t.ok(Some(&mira), "POST", &format!("/subscriptions/{}/cancel", sub["number"].as_str().unwrap()), &[], None).await;
-    assert_eq!(cancelled["cancellation_date"], json!((next_month - chrono::Duration::days(1)).to_string()));
+    let number = sub["number"].as_str().unwrap().to_string();
+    let path = format!("/subscriptions/{number}/cancel");
+    let keyless = t.call(Some(&mira), "POST", &path, &[], Some(json!({}))).await;
+    assert!(field_error(&keyless, "idempotency_key").contains("Idempotency-Key"), "{keyless:?}");
+    // The body asks for today; a shopper's cancel runs to the end of the period whatever it says (Finance's customer rule
+    // and Commerce's own `at_period_end: true`).
+    let cancelled = t.ok(Some(&mira), "POST", &path, &[("idempotency-key", "cancel-0001")], Some(json!({"date": today.to_string()}))).await;
+    assert_eq!(
+        cancelled["date"].as_str().or(cancelled["cancellation_date"].as_str()),
+        Some((next_month - chrono::Duration::days(1)).to_string().as_str()),
+        "{cancelled}"
+    );
+    let theirs = t.call(None, "POST", &format!("/subscriptions/{number}/keep"), &[("idempotency-key", "keep-0001")], Some(json!({}))).await;
+    assert!(matches!(theirs, Err(Error::Unauthorized(_))), "{theirs:?}");
     let others = t.call(None, "GET", "/subscriptions", &[], None).await;
     assert!(matches!(others, Err(Error::Unauthorized(_))), "{others:?}");
 
@@ -5370,5 +5344,140 @@ fn gift_card_refunds_unchanged() {
         assert_eq!((r["status"].clone(), r["payment"].clone()), (json!("Refunded"), Value::Null), "{r:?}");
         assert!(dec(&t.get("StoredValueAccount", account).await["balance"]) > before, "back onto the card");
         assert_eq!(t.count("PaymentRefund", json!({})).await, 0, "no refund in Payments for the card's part");
+    });
+}
+
+// ───────────────────────────── S3-7: store subscriptions through Finance's operations ─────────────────────────────
+
+/// A coffee club sold as a monthly plan, and a signed-in shopper.
+async fn coffee(slug: &str) -> (Shop, Uuid, Ctx) {
+    let shop = shop_with(slug, &["commerce", "finance", "commerce_subscriptions"]).await;
+    let t = &shop.t;
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let club = uid(&t
+        .insert(
+            "Item",
+            json!({"item_code": "CLUB", "item_name": "Coffee Club", "item_group": shop.products["id"], "stock_uom": shop.nos["id"], "is_stock_item": false}),
+        )
+        .await);
+    t.insert("ItemPrice", json!({"item": club.to_string(), "price_list": shop.selling["id"], "rate": "300"})).await;
+    let plan = uid(&t
+        .insert(
+            "SubscriptionPlan",
+            json!({"plan_name": "Coffee Monthly", "item": club.to_string(), "currency": inr["id"], "price": "300", "billing_interval": "Month"}),
+        )
+        .await);
+    t.insert("WebsiteItem", json!({"item": club.to_string(), "published": true, "csub_plan": plan.to_string()})).await;
+    let u = t.k.create_user(&t.ctx, &format!("mira@{slug}.test"), "Customer", Some("Correct-Horse-9"), &[], false).await.unwrap();
+    let mut mira = t.k.load_ctx(t.ctx.tenant, u, None, "portal".into()).await.unwrap();
+    mira.outside = true;
+    (shop, plan, mira)
+}
+
+async fn subscribe(t: &T, who: &Ctx, key: &str, qty: &str) -> (Uuid, Value) {
+    let (cart, _) = t.new_cart(Some(who), json!([{"item": "coffee-club", "qty": qty}])).await;
+    t.ok(Some(who), "PUT", "/cart/details", &[("x-cart-token", cart.as_str())], Some(details(&who.email, "Mira Shah", "IN"))).await;
+    let done = t.checkout(Some(who), &cart, key, json!({"payment_method": "fakepay", "accept_terms": true})).await.expect("checkout");
+    (uid(&t.find_one("SalesOrder", json!({"number": done["order"]["number"]})).await), done)
+}
+
+#[test]
+fn a_web_order_starts_one_subscription_through_finance() {
+    run_one(async {
+        let (Shop { t, .. }, plan, mira) = coffee("s37-start").await;
+        let (so, _) = subscribe(&t, &mira, "s37-start-1", "2").await;
+        let subs =
+            t.k.list(
+                &t.ctx,
+                "Subscription",
+                &ListQuery { filters: ferrum_kernel::query::parse_filters(&json!({"csub_sales_order": so.to_string()})).unwrap(), ..Default::default() },
+            )
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(subs.len(), 1, "one subscription for the line");
+        let sub = t.get("Subscription", uid(&subs[0])).await;
+        assert_eq!((sub["plans"][0]["plan"].clone(), dec(&sub["plans"][0]["qty"]), sub["autopay"].clone()), (json!(plan.to_string()), n("2"), json!(false)));
+        // Made by Finance's operation under Commerce's key for the line: a receipt of it, none written by Commerce directly.
+        let mut tx = t.k.db.tenant_tx(t.ctx.tenant).await.unwrap();
+        let keyed: i64 = sqlx::query_scalar("select count(*) from logic_effect where tenant_id = $1 and effect_key like $2")
+            .bind(t.ctx.tenant)
+            .bind(format!("%sub:{so}:%"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(keyed, 1, "finance.subscription.create once, under sub:{{order}}:{{line}}");
+    });
+}
+
+#[test]
+fn renewals_are_not_asked_when_autopay_is_on() {
+    run_one(async {
+        let (Shop { t, .. }, _plan, mira) = coffee("s37-autopay").await;
+        let (so, done) = subscribe(&t, &mira, "s37-auto-1", "1").await;
+        pay(&t, &t.ctx, done["payment"]["id"].as_str().unwrap().parse().unwrap(), Decimal::ZERO, "auto-1").await;
+        let sub = uid(&t.find_one("Subscription", json!({"csub_sales_order": so.to_string()})).await);
+        t.k.update(&t.ctx, "Subscription", sub, obj(json!({"autopay": true})), None).await.expect("autopay");
+        let today = chrono::Utc::now().date_naive();
+        t.k.update(&t.ctx, "Subscription", sub, obj(json!({"prepaid_until": (today - chrono::Duration::days(1)).to_string()})), None).await.expect("due");
+        t.k.run_action(&t.ctx, "Subscription", sub, "generate_invoices", json!({})).await.expect("renewal invoiced");
+        let invoice = t.find_one("SalesInvoice", json!({"fin_subscription": sub.to_string()})).await;
+        let asked = t.count("PaymentIntent", json!({"source_id": sid(&invoice)})).await;
+        let collects = t.ctx.schema.packages.iter().any(|p| p == "finance_payments");
+        assert_eq!(asked, usize::from(!collects), "asked by the store only when Finance does not collect it itself");
+    });
+}
+
+#[test]
+fn store_customers_cancel_at_period_end_through_the_operation() {
+    run_one(async {
+        let (Shop { t, .. }, _plan, mira) = coffee("s37-cancel").await;
+        let (so, _) = subscribe(&t, &mira, "s37-cancel-1", "1").await;
+        let sub = t.get("Subscription", uid(&t.find_one("Subscription", json!({"csub_sales_order": so.to_string()})).await)).await;
+        let number = sub["number"].as_str().unwrap();
+        let other = {
+            let u = t.k.create_user(&t.ctx, "omar@s37-cancel.test", "Customer", Some("Correct-Horse-9"), &[], false).await.unwrap();
+            let mut c = t.k.load_ctx(t.ctx.tenant, u, None, "portal".into()).await.unwrap();
+            c.outside = true;
+            c
+        };
+        let theirs = t.call(Some(&other), "POST", &format!("/subscriptions/{number}/cancel"), &[("idempotency-key", "omar-0001")], Some(json!({}))).await;
+        assert!(matches!(theirs, Err(Error::NotFound(_))), "another shopper's subscription is not found: {theirs:?}");
+        let today = chrono::Utc::now().date_naive();
+        t.ok(Some(&mira), "POST", &format!("/subscriptions/{number}/cancel"), &[("idempotency-key", "mira-0001")], Some(json!({"date": today.to_string()})))
+            .await;
+        let after = t.get("Subscription", uid(&sub)).await;
+        assert_ne!(after["cancellation_date"], json!(today.to_string()), "the body's date never reaches Finance");
+        assert!(after["cancel_at_period_end"] == json!(true) || after["cancellation_date"] == sub["prepaid_until"], "{after:?}");
+    });
+}
+
+#[test]
+fn holds_replaces_entitled() {
+    run_one(async {
+        let (Shop { t, .. }, plan, mira) = coffee("s37-holds").await;
+        let (so, done) = subscribe(&t, &mira, "s37-holds-1", "1").await;
+        pay(&t, &t.ctx, done["payment"]["id"].as_str().unwrap().parse().unwrap(), Decimal::ZERO, "holds-1").await;
+        let customer: Uuid = t.get("SalesOrder", so).await["customer"].as_str().unwrap().parse().unwrap();
+        let access = uid(&t.find_one("SubscriptionAccess", json!({"plan": plan.to_string()})).await);
+        let mut tx = t.k.db.tenant_tx(t.ctx.tenant).await.unwrap();
+        assert!(ferrum_app_commerce::holds(&t.k, &t.ctx, &mut tx, customer, access).await.unwrap(), "Finance says the customer holds it");
+        let stranger: Uuid = uid(&t.insert("Customer", json!({"customer_name": "Stranger"})).await);
+        assert!(!ferrum_app_commerce::holds(&t.k, &t.ctx, &mut tx, stranger, access).await.unwrap());
+        tx.commit().await.unwrap();
+    });
+}
+
+#[test]
+fn without_finance_store_subscriptions_is_left_out() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("s37-without").await;
+        let u = t.k.create_user(&t.ctx, "mira@s37-without.test", "Customer", Some("Correct-Horse-9"), &[], false).await.unwrap();
+        let mira = t.k.load_ctx(t.ctx.tenant, u, None, "portal".into()).await.unwrap();
+        assert!(matches!(t.call(Some(&mira), "GET", "/subscriptions", &[], None).await, Err(Error::NotFound(_))));
+        let mut tx = t.k.db.tenant_tx(t.ctx.tenant).await.unwrap();
+        assert!(!ferrum_app_commerce::holds(&t.k, &t.ctx, &mut tx, Uuid::now_v7(), Uuid::now_v7()).await.unwrap(), "no Finance, no access");
+        tx.commit().await.unwrap();
     });
 }

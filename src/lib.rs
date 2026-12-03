@@ -88,10 +88,10 @@ pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/subscriptions/a
 /// delivery; its package is `commerce_telecom`, its code this crate's (`otp.rs`). It ships with Commerce.
 pub const TELECOM_CONNECTOR_MANIFEST: &str = include_str!("../connectors/telecom/app.yaml");
 
-/// Whether `customer` has a store subscription to `plan` that gives them what it sells (trialling or
-/// active), for apps that sell access through the store.
-pub async fn entitled(tx: &mut ferrum_kernel::Tx, tenant: uuid::Uuid, customer: uuid::Uuid, plan: uuid::Uuid) -> Result<bool> {
-    subscriptions::entitled(tx, tenant, customer, plan).await
+/// Whether `customer` holds what Finance's subscription access `access` gives (asked of Finance; false where Store
+/// Subscriptions or Finance is not installed), for apps that sell access through the store.
+pub async fn holds(k: &Kernel, ctx: &Ctx, tx: &mut ferrum_kernel::Tx, customer: uuid::Uuid, access: uuid::Uuid) -> Result<bool> {
+    subscriptions::holds(k, ctx, tx, customer, access).await
 }
 
 /// This package's reports.

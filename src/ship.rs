@@ -51,6 +51,10 @@ pub(crate) fn guard(hc: &HookCtx<'_>, so: &Doc) -> Result<()> {
 async fn invoice(hc: &mut HookCtx<'_>, actor: &Ctx, so: Uuid) -> Result<Value> {
     let made = hc.kernel.run_action_tx(actor, hc.tx, "SalesOrder", so, "make_sales_invoice", &json!({})).await?;
     let sid = made_id(&made)?;
+    // S3-7: a subscription line is the first period's service, from the order's day to the day it is paid up to.
+    if crate::subscriptions::service_dates(hc.kernel, actor, hc.tx, so, sid).await? {
+        tracing::debug!(%sid, "service dates on the subscription lines");
+    }
     let posted = hc.kernel.submit_tx(actor, hc.tx, "SalesInvoice", sid, None).await?;
     // A card holding part of the order is redeemed by its invoice: note what it paid.
     let store = Store::load(hc.kernel, hc.ctx, hc.tx).await?;

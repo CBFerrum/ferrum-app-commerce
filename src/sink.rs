@@ -98,6 +98,10 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, so: Uuid, topic: &str, paylo
     }
     // 4. Nothing live, nothing taken: the balance an edit waits to ask, or the order is one nobody will pay.
     let unpaid = ended(k, ctx, tx, &store, so, &pays, Some(topic)).await?;
+    // S3-7: a subscription's first payment saved a method: Finance collects the renewals.
+    if topic == "intent_captured" {
+        crate::subscriptions::autopay(k, ctx, tx, so, &pays).await?;
+    }
     // 5. A receipt booked after the order's invoice: applied to it now.
     if topic == "movement_posted" && payload.get("kind").and_then(Value::as_str) == Some("charge") {
         apply_to_invoices(k, ctx, tx, so).await?;
