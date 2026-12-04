@@ -5475,7 +5475,9 @@ fn holds_replaces_entitled() {
         let (so, done) = subscribe(&t, &mira, "s37-holds-1", "1").await;
         pay(&t, &t.ctx, done["payment"]["id"].as_str().unwrap().parse().unwrap(), Decimal::ZERO, "holds-1").await;
         let customer: Uuid = t.get("SalesOrder", so).await["customer"].as_str().unwrap().parse().unwrap();
-        let access = uid(&t.find_one("SubscriptionAccess", json!({"plan": plan.to_string()})).await);
+        // What the plan gives (Finance's SubscriptionAccess, named on the plan's `access` table).
+        let access = uid(&t.insert("SubscriptionAccess", json!({"access_name": "Coffee Club Members"})).await);
+        t.k.update(&t.ctx, "SubscriptionPlan", plan, obj(json!({"access": [{"access": access.to_string()}]})), None).await.expect("the plan gives it");
         let mut tx = t.k.db.tenant_tx(t.ctx.tenant).await.unwrap();
         assert!(ferrum_app_commerce::holds(&t.k, &t.ctx, &mut tx, customer, access).await.unwrap(), "Finance says the customer holds it");
         let stranger: Uuid = uid(&t.insert("Customer", json!({"customer_name": "Stranger"})).await);
