@@ -5748,3 +5748,31 @@ fn an_agent_shops_end_to_end() {
         assert!(!tracked.to_string().contains("provider_ref"), "never a provider's reference");
     });
 }
+
+#[test]
+fn every_held_payment_of_an_order_is_captured_once() {
+    run_one(async {
+        let Shop { t, .. } = small_shop("c2-held").await;
+        let pk = kit();
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "heldpay", "c2-held-0001").await;
+        pay(&t, &t.ctx, a.request.unwrap(), a.total, "c2-1").await;
+        // A second held payment of the same order (as an edit's balance would be), on the held account.
+        let mgr = payments_manager(&t).await;
+        let second = uid(&t
+            .k
+            .insert(
+                &mgr,
+                "PaymentIntent",
+                obj(json!({"account": pk.held, "amount": "10", "description": "Balance", "source_entity": "SalesOrder",
+                "source_id": a.so.to_string(), "purpose": "balance:2", "payer_email": GUEST})),
+            )
+            .await
+            .expect("a second held payment"));
+        pay(&t, &t.ctx, second, n("10"), "c2-2").await;
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"notify": "No", "invoice": "No"})).await.expect("shipped");
+        for intent in [a.request.unwrap(), second] {
+            let route = format!("POST /payments/{}/capture", chosen(intent, 1));
+            assert_eq!(pk.fake.calls(&route), 1, "each held payment captured once, under its own key");
+        }
+    });
+}

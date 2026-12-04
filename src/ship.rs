@@ -125,13 +125,13 @@ pub(crate) fn fulfilment(per_delivered: Decimal) -> &'static str {
 pub async fn web_ship(hc: &mut HookCtx<'_>, so: &Doc, params: &Value) -> Result<Value> {
     guard(hc, so)?;
     let so_id = id(so, "id").ok_or_else(|| Error::internal("order without id"))?;
-    // A payment held at checkout is taken at the first shipment: asked once (`capture:{so}`), under way while the
+    // A payment held at checkout is taken at the first shipment: each held payment asked once (`capture:{intent}`), under way while the
     // parcel leaves; the sink follows `intent_captured` (Paid) or `intent_capture_failed` (managers told).
     if s(so, "commerce_payment_status") == Some("Authorized") {
         let sctx = ferrum_domain::util::sys(hc.ctx);
         let pays = crate::payments::of_order(hc.kernel, &sctx, hc.tx, so_id).await?;
-        if let Some(held) = pays.iter().find(|p| p.status == "Authorized") {
-            crate::payments::capture(hc.kernel, &sctx, hc.tx, held, so_id).await?;
+        for held in pays.iter().filter(|p| p.status == "Authorized") {
+            crate::payments::capture(hc.kernel, &sctx, hc.tx, held).await?;
         }
     }
     if d(so, "per_delivered") >= Decimal::ONE_HUNDRED {

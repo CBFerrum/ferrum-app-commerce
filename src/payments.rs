@@ -236,9 +236,10 @@ pub async fn void(k: &Kernel, ctx: &Ctx, tx: &mut Tx, pay: &Pay, why: &str) -> R
     }
 }
 
-/// Takes a held payment (Y3) when the order's first parcel ships, under `capture:{so}`.
-pub async fn capture(k: &Kernel, ctx: &Ctx, tx: &mut Tx, pay: &Pay, so: Uuid) -> Result<Value> {
-    call(k, &sys(ctx), tx, Invocation::new(CAPTURE, json!({"id": pay.id, "params": {}})).key(format!("capture:{so}"))).await
+/// Takes a held payment (Y3) when the order's first parcel ships, under `capture:{intent}`: one key per payment, so an
+/// order's second held payment (the balance after an edit) is captured too, each once.
+pub async fn capture(k: &Kernel, ctx: &Ctx, tx: &mut Tx, pay: &Pay) -> Result<Value> {
+    call(k, &sys(ctx), tx, Invocation::new(CAPTURE, json!({"id": pay.id, "params": {}})).key(format!("capture:{}", pay.id))).await
 }
 
 /// A payment as the shopper and the desk see it: never the provider's reference, never the account's id.
