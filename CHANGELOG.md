@@ -24,8 +24,6 @@ Needs Payments 0.4.0 or later (it is now required; package `payments` 0.1.9), ER
   Finance's operation with its customer rules and an Idempotency-Key; renewals are asked of Payments unless Finance
   collects them itself (autopay, turned on when the first payment saved a method). `ferrum_app_commerce::entitled` is
   replaced by `holds` (Finance's `subscription_access.holds`). Store Subscriptions 0.2.0 needs Finance 0.14.
-- **The desk's previews are the operations themselves (commerce-routes).** Change preview and the refund plan run
-  `web_update_items` and the new `OrderRefund.plan` as dry runs of the platform: nothing is kept, no receipt.
 - **Wrong coupon codes counted; a guard before the first cart (COM-T6).** Twenty codes an hour per network on the
   storefront and per cart on every path; a visitor's first cart needs the page's solved challenge and an empty
   honeypot.

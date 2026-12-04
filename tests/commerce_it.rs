@@ -5497,52 +5497,6 @@ fn without_finance_store_subscriptions_is_left_out() {
     });
 }
 
-// ───────────────────────────── commerce-routes: the desk's previews are dry runs ─────────────────────────────
-
-#[test]
-fn a_preview_leaves_no_receipt() {
-    run_one(async {
-        let Shop { t, .. } = small_shop("routes-dry").await;
-        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "fakepay", "routes-dry-1").await;
-        pay(&t, &t.ctx, a.request.unwrap(), a.total, "routes-1").await;
-        let counted = |sql: &'static str| {
-            let t = &t;
-            async move {
-                let mut tx = t.k.db.tenant_tx(t.ctx.tenant).await.unwrap();
-                let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(t.ctx.tenant).fetch_one(&mut *tx).await.unwrap();
-                tx.commit().await.unwrap();
-                n
-            }
-        };
-        let receipts = "select count(*) from logic_effect where tenant_id = $1";
-        let outbox = "select count(*) from outbox where tenant_id = $1";
-        let (r0, o0) = (counted(receipts).await, counted(outbox).await);
-        let line = t.get("SalesOrder", a.so).await["items"][0]["idx"].clone();
-        let preview = t
-            .ok(Some(&t.ctx), "POST", "/desk/change-preview", &[], Some(json!({"sales_order": a.so.to_string(), "changes": [{"line": line, "qty": "2"}]})))
-            .await;
-        assert_eq!(preview["preview"], json!(true), "{preview}");
-        let plan = t.ok(Some(&t.ctx), "POST", "/desk/refund-plan", &[], Some(json!({"sales_order": a.so.to_string(), "kind": "Cancellation"}))).await;
-        assert!(plan.get("payable").is_some(), "{plan}");
-        assert_eq!((counted(receipts).await, counted(outbox).await), (r0, o0), "a dry run keeps no receipt and sends no event");
-        assert_eq!(intents_of(&t, a.so).await.len(), 1, "nor asks Payments for anything");
-        assert_eq!(t.count("OrderRefund", json!({"sales_order": a.so.to_string()})).await, 0);
-    });
-}
-
-#[test]
-fn the_desk_previews_are_no_debt() {
-    // Both desk previews run the declared operation itself (`Invocation::dry_run`), so agent_parity lists no write route
-    // of Commerce outside the gate but the public and portal ones.
-    let site = include_str!("../src/site.rs");
-    for route in [r#"["desk", "refund-plan"]"#, r#"["desk", "change-preview"]"#] {
-        let at = site.find(route).unwrap_or_else(|| panic!("{route} is a route"));
-        let arm = &site[at..at + 900];
-        assert!(arm.contains(".dry_run()"), "{route} runs its operation as a dry run");
-    }
-    assert!(!site.contains("edit::preview") && !site.contains("refund::plan("), "the previews' own code is gone");
-}
-
 // ───────────────────────────── COM-T6: wrong coupon codes counted; a guard before the first cart ─────────────────────────────
 
 /// A storefront request from `ip` (the test's `call` always comes from one address).

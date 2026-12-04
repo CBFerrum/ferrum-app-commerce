@@ -453,16 +453,15 @@ async fn estimate(hc: &mut HookCtx<'_>, plan: &Plan) -> Result<Decimal> {
 
 // ───────────────────────────── what the desk may ask for ─────────────────────────────
 
-/// What a person may send back on an order, and what a choice comes to, for the desk's dialog: the lines that can
-/// still come back and how many, the payment and what it still holds, whether the order can be cancelled with a refund
-/// instead, and, when lines are chosen, the amount the server would work out. The declared collection action
-/// `OrderRefund.plan`, which the desk only ever runs as a dry run (`Invocation::dry_run`): the transaction is rolled
-/// back whatever it did, and its figures come from savepoints `plan_in` rolls back itself.
-async fn plan_action(hc: &mut HookCtx<'_>, params: &Value) -> Result<Value> {
-    hc.ctx.require("SalesOrder", Action::Read)?;
-    let so =
-        params.get("sales_order").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::field("sales_order", "is required"))?;
-    let asked: Vec<Asked> = params
+/// What a person may send back on an order, and what a choice comes to, for the desk's dialog: the
+/// lines that can still come back and how many, the payment and what it still holds, whether the
+/// order can be cancelled with a refund instead, and, when lines are chosen, the amount the server
+/// would work out. Nothing is written: the credit notes it makes to find the amount are thrown away.
+pub async fn plan(k: &Kernel, user: &Ctx, ctx: &Ctx, body: &Map<String, Value>) -> Result<Value> {
+    user.require("OrderRefund", Action::Create)?;
+    user.require("SalesOrder", Action::Read)?;
+    let so = body.get("sales_order").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::field("sales_order", "is required"))?;
+    let asked: Vec<Asked> = body
         .get("lines")
         .and_then(Value::as_array)
         .map(|a| {
@@ -479,9 +478,14 @@ async fn plan_action(hc: &mut HookCtx<'_>, params: &Value) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let cancel = params.get("kind").and_then(Value::as_str) == Some("Cancellation");
-    let shipping = params.get("include_shipping").and_then(Value::as_bool).unwrap_or(false);
-    plan_in(hc, so, &asked, shipping, cancel).await
+    let cancel = body.get("kind").and_then(Value::as_str) == Some("Cancellation");
+    let shipping = body.get("include_shipping").and_then(Value::as_bool).unwrap_or(false);
+    let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    let ent = k.entity(ctx, "OrderRefund")?;
+    let mut hc = HookCtx { kernel: k, ctx, tx: &mut tx, entity: &ent };
+    let out = plan_in(&mut hc, so, &asked, shipping, cancel).await;
+    tx.rollback().await?;
+    out
 }
 
 async fn plan_in(hc: &mut HookCtx<'_>, so_id: Uuid, asked: &[Asked], shipping: bool, cancel: bool) -> Result<Value> {
@@ -662,13 +666,6 @@ impl DocHook for OrderRefundHook {
             notify_managers(hc.tx, hc.ctx.tenant, "A refund needs a decision", Some(&body), "OrderRefund", refund).await?;
         }
         Ok(())
-    }
-
-    async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
-        Ok(match name {
-            "plan" => Some(plan_action(hc, params).await?),
-            _ => None,
-        })
     }
 
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
