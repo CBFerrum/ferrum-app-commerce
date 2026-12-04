@@ -282,7 +282,7 @@ Every minute, one replica at a time: follow web orders still Pending whose payme
 | With | How | Needs |
 |---|---|---|
 | ERP | Items, customers, price lists, stock, sales orders, invoices, promotions, gift cards and store credit are ERP's; finding or making a customer is ERP's operation | ERP 0.34.0 or later |
-| Payments (required) | A web order's payments, captures, voids and refunds through its operations (`uses`), its events read back | Payments 0.3.1 or later, a payment account chosen for each store payment method |
+| Payments (required) | A web order's payments, captures, voids and refunds through its operations (`uses`), its events read back | Payments 0.4.0 or later, a payment account chosen for each store payment method |
 | Finance | The Store Subscriptions connector sells plans | Finance installed |
 | Telecom | The Phone Check connector asks for a one-time code before cash on delivery, through Telecom's verification operations | Telecom 0.9 or later installed, and the store's setting on |
 | Stock Operations | Generate Variants | Installed |

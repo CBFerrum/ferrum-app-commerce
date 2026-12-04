@@ -8,15 +8,15 @@ uses:
   - {capability: selling.company.customers_of, version: "^0.2"}
   - {capability: selling.company.customer_for, version: "^0.2"}
   # Payments' operations: a web order's payments, their capture, void and refunds (src/payments.rs, src/refund.rs).
-  - {capability: payments.payment_intent.create, version: "^0.1"}
-  - {capability: payments.payment_intent.read, version: "^0.1"}
-  - {capability: payments.payment_intent.list, version: "^0.1"}
-  - {capability: payments.payment_intent.capture, version: "^0.1"}
-  - {capability: payments.payment_intent.void, version: "^0.1"}
-  - {capability: payments.payment_intent.refund, version: "^0.1"}
-  - {capability: payments.payment_refund.read, version: "^0.1"}
-  - {capability: payments.payment_account.read, version: "^0.1"}
-  - {capability: payments.payment_account.list, version: "^0.1"}
+  - {capability: payments.payment_intent.create, version: "^0.1.9"}
+  - {capability: payments.payment_intent.read, version: "^0.1.9"}
+  - {capability: payments.payment_intent.list, version: "^0.1.9"}
+  - {capability: payments.payment_intent.capture, version: "^0.1.9"}
+  - {capability: payments.payment_intent.void, version: "^0.1.9"}
+  - {capability: payments.payment_intent.refund, version: "^0.1.9"}
+  - {capability: payments.payment_refund.read, version: "^0.1.9"}
+  - {capability: payments.payment_account.read, version: "^0.1.9"}
+  - {capability: payments.payment_account.list, version: "^0.1.9"}
 field_prefix: commerce_
 
 overlays:
