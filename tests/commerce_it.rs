@@ -5033,7 +5033,7 @@ fn checkout_creates_a_payment_and_the_order_is_paid_on_capture() {
         // Payments' event handed out again (a redelivery): claimed already, nothing changes.
         t.sql("update outbox set dispatched_at = null where topic like 'payments.intent_%'").await;
         settle(&t).await;
-        assert_eq!(paid_events(events(&t, "commerce.order_paid").await), 1, "a repeated event changes nothing (first_time)");
+        assert_eq!(paid_events(events(&t, "commerce.order_paid").await), 1, "a repeated event changes nothing");
     });
 }
 
@@ -5774,5 +5774,38 @@ fn every_held_payment_of_an_order_is_captured_once() {
             let route = format!("POST /payments/{}/capture", chosen(intent, 1));
             assert_eq!(pk.fake.calls(&route), 1, "each held payment captured once, under its own key");
         }
+    });
+}
+
+#[test]
+fn a_redelivered_payment_event_is_followed_once() {
+    // What only the sink's claim (`outbox::first_time`) prevents: a failed capture tells the managers once, however often
+    // Payments' event is handed out (the order's status does not change on it, so nothing else stops a second notice).
+    run_one(async {
+        let Shop { t, tenant, .. } = small_shop("c3-once").await;
+        let pk = kit();
+        let a = place(&t, json!([{"item": "blue-mug", "qty": 1}]), GUEST, "heldpay", "c3-once-0001").await;
+        pay(&t, &t.ctx, a.request.unwrap(), a.total, "c3-1").await;
+        let route = format!("POST /payments/{}/capture", chosen(a.request.unwrap(), 1));
+        pk.fake
+            .fault(&route, fakepay::Fault::Answer(402, json!({"error": {"type": "card_error", "message": "the hold was released", "code": "capture_failed"}})));
+        t.k.run_action(&t.ctx, "SalesOrder", a.so, "web_ship", json!({"notify": "No", "invoice": "No"})).await.expect("shipped");
+        settle(&t).await;
+        let told = || async {
+            let mut tx = t.k.db.tenant_tx(tenant).await.unwrap();
+            let n: i64 =
+                sqlx::query_scalar("select count(*) from notification where tenant_id = $1 and title like 'The payment of order % could not be taken%'")
+                    .bind(tenant)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            n
+        };
+        let first = told().await;
+        assert!(first >= 1, "the managers are told the capture failed");
+        t.sql("update outbox set dispatched_at = null where topic = 'payments.intent_capture_failed'").await;
+        settle(&t).await;
+        assert_eq!(told().await, first, "a redelivered event is claimed already: no second notice");
     });
 }
