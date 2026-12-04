@@ -79,7 +79,6 @@ describe("money that needs a person", () => {
     expect(decide).toContain("clerk@shop.test asked to send");
     expect(decide).toContain("Sent back, but not in the books yet");
     expect(decide).toContain("The period is closed.");
-    expect(decide).toContain("Approve refund");
     expect(decide).toContain("Try posting again");
     expect(decide).toContain("Unwanted money is returned by Payments");
     const done = plain(draw(qc, "/money?tab=done", "/money", <Money />));

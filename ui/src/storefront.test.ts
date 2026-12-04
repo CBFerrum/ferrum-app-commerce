@@ -254,7 +254,7 @@ describe("an order", () => {
 
   it("offers a way to try again when the payment failed, and asks for the email the link does not hold", async () => {
     const failed = { id: "p1", status: "Failed", gateway: "stripe", amount: "450", currency: "INR", label: "Card" };
-    serve({ ...track(order({ payments: [failed] })), "GET /store": store, "POST /orders/pay": () => ({ payment_request: { id: "p2", status: "Initiated", payment_url: "https://pay.example/x" } }) });
+    serve({ ...track(order({ payments: [failed] })), "GET /store": store, "POST /orders/pay": () => ({ payment: { id: "p2", status: "Open", pay_url: "https://pay.example/x" } }) });
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign, origin: "http://localhost:3000", pathname: "/order", search: "", hash: `#n=${link.number}&t=${link.token}`, reload: vi.fn() });
     await on();
@@ -305,7 +305,7 @@ describe("an order", () => {
     const rest = { id: "p2", status: "Expired", gateway: "stripe", amount: "300", currency: "INR", label: "Card" };
     const gift = { paid: "150", held: "0", held_until: null, balance_left: "850" };
     // The server says Expired for an order only a card's part paid (src/payment.rs).
-    serve({ ...track(order({ payment_status: "Expired", gift_card: gift, totals: { subtotal: "400", shipping: "50", taxes: [], rounded_total: "450", grand_total: "450" }, payments: [rest, card] })), "GET /store": store, "POST /orders/pay": () => ({ payment_request: { id: "p3", status: "Initiated", payment_url: "https://pay.example/r" } }) });
+    serve({ ...track(order({ payment_status: "Expired", gift_card: gift, totals: { subtotal: "400", shipping: "50", taxes: [], rounded_total: "450", grand_total: "450" }, payments: [rest, card] })), "GET /store": store, "POST /orders/pay": () => ({ payment: { id: "p3", status: "Open", pay_url: "https://pay.example/r" } }) });
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign, origin: "http://localhost:3000", pathname: "/order", search: "", hash: `#n=${link.number}&t=${link.token}`, reload: vi.fn() });
     await on();

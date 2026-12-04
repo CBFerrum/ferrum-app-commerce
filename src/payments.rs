@@ -248,7 +248,9 @@ pub fn view(p: &Pay, method: Option<&PaymentMethod>) -> Value {
     json!({
         "id": p.id, "number": p.number, "status": p.status, "closing": p.closing, "amount": money(p.amount),
         "captured": money(p.captured), "refunded": money(p.refunded),
-        "pay_url": if p.live() && !expired { p.pay_url.clone() } else { None },
+        // Where the payer pays, while they still can (not once the payment is held or taken).
+        "pay_url": if matches!(p.status.as_str(), "Open" | "Awaiting Payer") && !expired { p.pay_url.clone() } else { None },
+        "offline": method.is_some_and(PaymentMethod::offline),
         "expires_at": p.expires_at,
         "method": method.map(|m| m.label.clone()),
         "instructions": method.filter(|m| m.offline()).and_then(|m| m.instructions.clone()),

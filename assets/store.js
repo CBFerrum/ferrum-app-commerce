@@ -853,8 +853,15 @@ function refunds(o) {
 }
 
 /** What the order's payments came to, sorted by what they are: a gift card's part, money paid, the one still asked for, the ones that did not go through. */
+/** A payment as the server answers it (the Payments app's words) in the words this page is written in. */
+function legacy(p) {
+  // Waiting for the payer (a manual account) is still to pay, as Open is.
+  const status = p.status?.startsWith("Awaiting") ? "Initiated" : ({ Open: "Initiated", Processing: "Initiated", Authorized: "Paid", Captured: "Paid", Voided: "Cancelled" }[p.status] ?? p.status);
+  return { ...p, status, payment_url: p.payment_url ?? p.pay_url ?? null, gateway: p.gateway ?? (p.offline ? "Manual" : p.method ?? "") };
+}
+
 function paymentsOf(o) {
-  const all = o.payments ?? [];
+  const all = (o.payments ?? []).map(legacy);
   const other = all.filter((p) => p.gateway !== "Gift Card");
   const total = Number(o.totals?.rounded_total ?? o.totals?.grand_total ?? 0);
   const paid = other.filter((p) => p.status === "Paid");
@@ -983,7 +990,7 @@ async function orderView(root) {
   saved.set(ORDER, { number: o.number, email: o.email ?? null, token: o.token });
   const draw = (order) => {
     ready(root);
-    const due = (order.payments ?? []).find((p) => p.status === "Initiated" && p.gateway !== "Gift Card");
+    const due = (order.payments ?? []).map(legacy).find((p) => p.status === "Initiated" && p.gateway !== "Gift Card");
     const more = difference(order);
     const where = order.shipping_address ? t("order.delivering_to", { place: order.shipping_address.replaceAll("\n", ", ") }) : order.ship_to ? t("order.delivering_to", { place: order.ship_to }) : null;
     const lines = (order.items ?? []).map(orderLine(order));

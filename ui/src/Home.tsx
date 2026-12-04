@@ -103,7 +103,7 @@ function Payments() {
     // Web orders whose payment did not go through: the order's own status, from what Payments said of its payments.
     queryFn: ({ signal }) =>
       soft(list<Order>("SalesOrder", { filters: f([["commerce_web_order", "=", true], ["commerce_payment_status", "in", ["Failed", "Expired"]]]), sort: "modified desc", limit: 10, fields: "number,customer_name,commerce_payment_method,rounded_total,currency,commerce_payment_status" }, signal)).then((rows) =>
-        rows.map((o) => ({ id: o.id, sales_order: o.id, order_number: o.number, payer_name: o.customer_name, gateway: o.commerce_payment_method, amount: o.rounded_total == null ? null : String(o.rounded_total), currency_code: null, status: o.commerce_payment_status })),
+        rows.map((o): Payment => ({ id: o.id, sales_order: o.id, order_number: o.number, payer_name: o.customer_name, gateway: o.commerce_payment_method, amount: o.rounded_total == null ? null : String(o.rounded_total), currency_code: null, status: o.commerce_payment_status })),
       ),
   });
   if (q.error) return <p className="muted">{tr("Payments cannot be shown ({error}).", { error: refusal(q.error) })}</p>;
