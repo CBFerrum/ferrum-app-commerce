@@ -5327,12 +5327,18 @@ fn a_refund_failed_at_the_provider_shows_on_the_order_refund() {
         let r = t.get("OrderRefund", rid).await;
         assert_eq!(r["status"], json!("Refund Failed"), "{r:?}");
         assert!(r["refund_error"].is_string());
-        // Approved again: a new refund in Payments (the earlier one ended and freed its amount), and it goes through.
+        let dead = r["payments_refund"].clone();
+        assert!(dead.is_null(), "the failed refund is let go of: {r:?}");
+        // Approved again: a NEW refund in Payments under the next attempt's key (the gate does not replay the dead one).
         pk.fake.fault("POST /refunds", fakepay::Fault::Pass);
         t.k.run_action(&t.ctx, "OrderRefund", rid, "approve_refund", json!({})).await.expect("approved again");
+        let again = t.get("OrderRefund", rid).await;
+        assert_eq!(again["payments_attempt"], json!(1));
+        let second = again["payments_refund"].as_str().expect("asked anew").to_string();
+        assert_eq!(t.count("PaymentRefund", json!({})).await, 2, "two refunds in Payments: the dead one and the new one");
         settle(&t).await;
-        assert_eq!(t.get("OrderRefund", rid).await["status"], json!("Refunded"));
-        assert_eq!(t.count("PaymentRefund", json!({})).await, 2);
+        let done = t.get("OrderRefund", rid).await;
+        assert_eq!((done["status"].clone(), done["payments_refund"].clone()), (json!("Refunded"), json!(second)), "the new refund is the one read back");
     });
 }
 

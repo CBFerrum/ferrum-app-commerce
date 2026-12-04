@@ -50,6 +50,7 @@
     - {name: payment, type: data, max_length: 36, read_only: true, label: Payment, description: "The payment (Payments) it gives back from"}
     - {name: payments_refund, type: data, max_length: 36, read_only: true, in_filter: true, label: Refund in Payments}
     - {name: payments_refund_status, type: data, max_length: 20, read_only: true, label: Payments Says}
+    - {name: payments_attempt, type: int, default: 0, read_only: true, hidden: true, no_copy: true, label: Attempt in Payments, description: "How many of its refunds Payments ended without paying: the next approval asks anew"}
     - {name: currency, type: link, to: Currency, read_only: true}
     - {name: currency_code, type: data, read_only: true, max_length: 3}
     - {name: amount, type: currency, currency: currency, read_only: true, in_list: true, description: "What goes back to the shopper: worked out by the server"}

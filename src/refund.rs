@@ -814,14 +814,18 @@ async fn ask_payments(hc: &mut HookCtx<'_>, doc: &Doc, so: &Doc) -> Result<Value
                "note": format!("Order {number}: {}", s(doc, "kind").unwrap_or("Return")), "approve": approve})
     };
     let handle = crate::keys::handle()?;
-    let first = ferrum_kernel::capability::Invocation::new(payments::REFUND, json!({"id": pay, "params": params(true)})).key(format!("order-refund:{refund}"));
+    // The attempt is part of the key: a refund Payments read back Failed or Declined raised it (`failed`), so approving
+    // again asks Payments anew instead of the gate replaying the dead refund's answer.
+    let attempt = doc.get("payments_attempt").and_then(Value::as_i64).unwrap_or(0);
+    let first = ferrum_kernel::capability::Invocation::new(payments::REFUND, json!({"id": pay, "params": params(true)}))
+        .key(format!("order-refund:{refund}:{attempt}"));
     let mut waiting = false;
     let answer = match hc.kernel.call_tx(&handle, hc.ctx, hc.tx, &first).await {
         Ok(r) => Ok(r.result),
         Err(e) if wants_a_grant(&e) => {
             waiting = true;
             let ask = ferrum_kernel::capability::Invocation::new(payments::REFUND, json!({"id": pay, "params": params(false)}))
-                .key(format!("order-refund:{refund}:ask"));
+                .key(format!("order-refund:{refund}:{attempt}:ask"));
             hc.kernel.call_tx(&handle, hc.ctx, hc.tx, &ask).await.map(|r| r.result)
         }
         Err(e) => Err(e),
@@ -873,10 +877,10 @@ pub(crate) async fn follow_refund(k: &Kernel, ctx: &Ctx, tx: &mut Tx, payload: &
         }
         "Failed" | "Declined" if s(&doc, "status") == Some("Approved") => {
             let words = read.get("last_refusal").and_then(Value::as_str).unwrap_or("declined in Payments").to_string();
-            failed(&mut hc, &doc, &words).await?;
+            failed(&mut hc, &doc, &words, true).await?;
         }
         "Reversed" if s(&doc, "status") == Some("Refunded") => {
-            failed(&mut hc, &doc, "the refund came back").await?;
+            failed(&mut hc, &doc, "the refund came back", false).await?;
             if let Some(so) = id(&doc, "sales_order") {
                 refresh_order(k, ctx, hc.tx, so).await?;
             }
@@ -887,13 +891,17 @@ pub(crate) async fn follow_refund(k: &Kernel, ctx: &Ctx, tx: &mut Tx, payload: &
 }
 
 /// The refund did not reach the shopper: Refund Failed with the words, the managers told.
-async fn failed(hc: &mut HookCtx<'_>, doc: &Doc, words: &str) -> Result<()> {
+/// `ended`: Payments' refund ended without paying (Failed, Declined): the next approval is a new attempt.
+async fn failed(hc: &mut HookCtx<'_>, doc: &Doc, words: &str, ended: bool) -> Result<()> {
     let refund = id(doc, "id").ok_or_else(|| Error::internal("refund without id"))?;
     let mut v = Doc::new();
     set(&mut v, "status", "Refund Failed");
     set(&mut v, "refund_error", words.chars().take(2000).collect::<String>());
-    // Approving again asks Payments anew (its earlier refund ended, the amount freed).
+    // Approving again asks Payments anew (its earlier refund ended, the amount freed), under the next attempt's key.
     set(&mut v, "payments_refund", Value::Null);
+    if ended {
+        set(&mut v, "payments_attempt", doc.get("payments_attempt").and_then(Value::as_i64).unwrap_or(0) + 1);
+    }
     hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "OrderRefund", refund, v).await?;
     let body = format!("{}: {words}", s(doc, "order_number").unwrap_or_default());
     notify_managers(hc.tx, hc.ctx.tenant, "A refund could not be sent", Some(&body), "OrderRefund", refund).await
